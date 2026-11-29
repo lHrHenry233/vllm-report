@@ -1,18 +1,209 @@
 {
   "date": "2026-11-28",
   "repo": "vllm-project/vllm",
-  "generated_at": "2026-11-28T11:51:05+08:00",
-  "daily_summary": "## 今日概览\n25 条（抓于当日上午，全天仍在进行）。三条线。一是内核侧的收益与阻塞修复：Qwen4Exp 新增 SM100 家族 tcgen05 指令的融合内核，把 hyperconnection 的 down 投影、注入列与 SiLU 合成一次 launch，B300 上 HC 链路快 1.6% 到 7.5%（#70160）；top_k_per_row_decode 让长度不超过 k 的行跳过 split 与 merge，MI355X 上 k=2048 提速 3.25 到 3.45 倍（#65427）；CuTe DSL 的 mbarrier 因上游 MLIR 删掉 NVVM 私有方言接口而在 import 阶段就报 AttributeError，改成内联 PTX（#70277）。二是 CI 与镜像的成批维护：ROCm 基础镜像升到 10.1 并跟着换 MORI v1.2.4 与 amd-smi（#62536），DGX Spark 那个 MoE 步骤把唯一一台 agent 的磁盘写满、从 11 月 26 日起把队列连同 main 和 nightly 堵了约一天，现在改成可选（#70412）。三是接口与前端继续补齐：Rust 前端上线 /v1/systemone，/v1/decisions 的打分类问题改走模型自己的打分 prompt（#70077、#70020）。\n\n## 今日重点\n\n### AMD / ROCm\n- **内核**：MiniMax-M3-MXFP8 在 MI300X 上配 AITER sparse PA 时每个 rank 都在 warmup 崩，原因是 gfx942 的 fallback 路径做 KV insert 时假设缓存是 flash 布局、没检查注意力后端实际分配了哪种，这次直接删掉这条 fallback（#68806）。按 token 逐头量化的 KV 精度测试在 MI355 上近期间歇性失败，做法从跳过某条 prompt 改成按 dtype 限定与 bf16 相比的对数概率偏移（#69603）。\n- **镜像与调度**：ROCm 基础镜像升到 10.1、MORI 升到 v1.2.4，10.1 移除了 rocm-smi 并自带 amd-smi，连接器测试与脚本跟着改（#62536）。Intel V1 测试此前调度在 16+ GiB 的 agent 上，16 GiB 的 Arc Pro B50 跑某个块校验用例每次都显存不足，改成只在 24 GiB 以上调度（#70344）。\n\n### NVIDIA\n- **融合内核**：Qwen4Exp 的 hyperconnection down 链路此前要走 Linear、split、hc_silu 三步，现在用 SM100 家族的 tcgen05 指令把 down 投影、注入列与 SiLU 融成一次 launch，对符合条件的合并权重在 M 大于 48 时生效，B300 上 HC 链路快 1.6% 到 7.5%（#70160）。SiLU-and-mul 加动态 group-128 FP8 的融合实现早就注册在内核库里，但因为缺少 linear 的 input_quant_key() 返回，在 CUDA 上从来没触发过，现在接上（#69778）。\n- **内核可用性**：CuTe DSL 的 mbarrier 原语此前经 NVVM 私有方言生成屏障指令，新版 nvidia-cutlass-dsl 依赖的上游 MLIR 把它删了，导致相关内核在 import 阶段就起不来，改为内联 PTX（#70277）。Inkling 2 的注意力内核调用 descriptor 的 _reinterpret，上游 Triton 已改名，3.9 下启动即失败，现在按版本选择实现（#69666）。Gemma 4 的 head 维度是混合的，批量不变模式会关掉 FA4，自动选后端时没有可用实现，现在退回 Triton（#70234）。\n\n### 跨平台 / 引擎通用\n- **接口与前端**：Rust 前端上线 /v1/systemone，与前一日的 /v1/decisions 一起把结构化决策接口搬到 Rust 侧（#70077）。/v1/decisions 此前把打分类问题也套用选择题 prompt、读字母 token 的概率，结果与模型原生打分方式不符，现在 score 类问题走每个模型自己的打分 prompt（#70020）。Transformers 后端的检查点转换器此前在改名之前匹配，作用域限定在子模型、前缀只有改名之后才存在的转换器永远不会执行，Molmo2 因此加载失败（#69995）。CompilationConfig 的 level 早改名成 mode，但校验器字段列表与报错文案里还留着 level（#51621）。ROCm 上为支持 torch.profiler 的 GPU trace 而在 import torch 前用 RTLD_GLOBAL 提升 libtorch_cpu.so 的逻辑，会无条件影响其它工具的符号解析，现在 HSA_TOOLS_LIB 已设置时跳过（#64752）。\n- **强化学习与权重传输**：训练端崩溃后如果不先调 /shutdown_weight_transfer_engine 就重连还在跑的 server，NCCL 与 sparse NCCL 引擎会用新通信器覆盖 model_update_group，而 PyNcclCommunicator 没有 finalizer，旧通信器连同它占的显存在每个 worker 上一直留着、每重连一次多一份；现在初始化前先自行 shutdown（#64335）。稀疏 NCCL 引擎把初始化校验、rendezvous 清理与批量稀疏广播编排全写在方法体里还直接调 torch.cuda.current_stream，像 vllm-ascend 那样的后端只能整段抄或 monkey-patch，现在抽出四个传输钩子（#70341）。\n- **通信与量化**：为 MoE 新增专家并行的 all-to-all 后端 mooncake_ep，此前已有 DeepEP、NIXL-EP、MoonEP 等模式，该后端已在 SGLang 集成（#58375）。\n- **CI 与其它**：torch 的 intra-op 线程数按物理核数起、不看容器 cgroup 配额，112 核宿主机上容器只拿到几个 CPU 时，一个调度周期内配额就见底、整个进程被 throttle，现在测试按配额限线程（#70356）。MoE 内核测试的全局清理改成只对确实需要的文件在测试前清一次（#70355）。arm64 CPU 镜像此前在干净 agent 上裸 docker build 每次都是冷的，现在走 registry 缓存加 sccache（#66438）。发布镜像装 KV 连接器时 LMCache 把 OpenTelemetry 压在 1.40.0 以下，uv 会跟随上限把栈降回去撞上 vLLM 自己的 1.45.1 下限（#67274）。mypy 治理第 7 批把剩余 23 个独立测试目录纳入严格检查、修掉 279 条诊断（#70036）。HuggingFace 上的 vllm-project 组织更名为 vllm，测试、CI、文档、示例里 129 个模型 ID 与 hf.co 链接全部改掉（#70374）。\n\n## 需要关注\n- #68806 直接删掉 gfx942 的原生 QK-norm/RoPE fallback，MiniMax-M3 在 MI300X 上必须走 AITER sparse PA 的正规路径。\n- #64335 修的是每重连一次就泄漏一份 NCCL 通信器与显存，跑强化学习权重同步且训练端会崩溃重启的部署值得优先升级。\n- HuggingFace 组织改名后，仍写 vllm-project/... 的外部脚本依赖 HF 重定向，建议尽快跟改（#70374）。\n- #70412 让 DGX Spark 的 MoE 内核步骤变成可选，需要覆盖时得手动触发。\n- 当日仍在进行，晚间合并的部分留到下一轮补。\n",
+  "generated_at": "2026-11-29T15:57:57+08:00",
+  "daily_summary": "## 今日概览\n38 条（含 Actions 全天数据校准后补的尾部 13 条）。三条主线。一是内核侧的收益与阻塞修复：Qwen4Exp 新增 SM100 家族 tcgen05 指令的融合内核，把 hyperconnection 的 down 投影、注入列与 SiLU 合成一次 launch，B300 上 HC 链路快 1.6% 到 7.5%，合入之后又跟进三处 warp 角色分工的改动（#70160、#70329）；top_k_per_row_decode 让长度不超过 k 的行跳过 split 与 merge，MI355X 上 k=2048 提速 3.25 到 3.45 倍（#65427）；SiLU-and-mul 加动态 group-128 FP8 的融合实现早就注册在内核库里，因为缺少 linear 的 input_quant_key() 返回而在 CUDA 上从来没触发过（#69778）。二是几个「不升级就跑不起来」的阻塞：CuTe DSL 的 mbarrier 因上游 MLIR 删掉 NVVM 私有方言接口而在 import 阶段报 AttributeError（#70277）；Inkling 2 用了被 Triton 3.9 改名的 descriptor 接口，3.9 下启动即失败（#69666）；Inkling 2 的 MoE GEMM 写死 Blackwell 内核名，Rubin（计算能力 10.7）加载就缺库（#70185）。三是 CI 与镜像的成批维护：ROCm 基础镜像升到 10.1 并跟着换 MORI v1.2.4 与 amd-smi（#62536），DGX Spark 那个 MoE 步骤把唯一一台 agent 的磁盘写满、从 11 月 26 日起把队列连同 main 和 nightly 堵住约一天（#70412）。\n\n## 今日重点\n\n### AMD / ROCm\n- **注意力内核**：可选的分段注意力后端此前只支持到头维 256，覆盖不了 Gemma 4 在 RDNA 上 256/512 混合的布局；这次把 ROCM_SEGMENTED_ATTN 扩到 D=512，改进 fp8 KV 缓存下的配置选择，并为 gfx12 新增原生 FP8 路径（#62666）。MiniMax-M3-MXFP8 在 MI300X 配 AITER sparse PA 时每个 rank 都在 warmup 崩，gfx942 的 fallback 假设缓存是 flash 布局、transpose 之后 split 直接抛 not enough values to unpack，本次把这条 fallback 删掉（#68806）。\n- **KV 卸载**：MiniMax M3 的解码路径此前拒绝 UMBP 这类连接器，KV 缓存卸载与单内核 decode 不能一起用；现在沿用 canonical-KV 的连接器能力方案，让 M3 专用 decode 与 M3.1 整层单内核 decode 都支持 UMBP 卸载（#68646）。UMBP 的按哈希粒度查找此前向每个 rank 询问所有被探测的对象，而调用方只关心是否所有 rank 共同持有，8 rank 的 Kimi K3 部署上一次长 prompt 查找要发数万个键、嵌入式模式下还逐个 rank 串行询问、同步查找因此阻塞调度；现在改为先向第一个 rank 取交集再收敛（#67943）。\n- **测试与镜像**：ROCm 基础镜像升 10.1、MORI 升 v1.2.4，10.1 移除 rocm-smi 自带 amd-smi，连接器测试与脚本跟着改（#62536）。按 token 逐头量化的 KV 精度测试在 MI355 上近期间歇失败，做法从跳过某条 prompt 改成按 dtype 限定与 bf16 相比的对数概率偏移（#69603）。\n\n### NVIDIA\n- **融合内核**：Qwen4Exp 的 hyperconnection down 链路此前要走 Linear、split、hc_silu 三步，现在用 tcgen05 指令融成一次 launch，M 大于 48 时生效、B300 上快 1.6% 到 7.5%（#70160）；跟进的三处改动把 hc_up_gate_mix 内核按 warp 分角色，warp 0 不等 PDL 就预取静态权重、warp 2 发射 tcgen05（#70329）。稀疏注意力的 Q 此前在 fp8 KV 下仍是 BF16，进不了只接受 FP8 缓存配 FP8 Q 的 FlashInfer PrimTS 内核，现在 prefill 与 decode 一律转成 FP8（#70349）。block-16 的 DFlash/DSpine 草稿在验证窗口超过 9 token 时退回分离内核，现在融合 GDN decode 内核的窗口提到 16 token（#70253）。\n- **内核可用性与量化**：CuTe DSL 的 mbarrier 原语此前经 NVVM 私有方言生成屏障，新版 nvidia-cutlass-dsl 依赖的上游 MLIR 把它删了，导致相关内核 import 阶段就起不来，改为内联 PTX（#70277）。Inkling 2 的注意力内核调用 descriptor 的 _reinterpret，上游 Triton 已改名 reinterpret，3.9 下启动即失败，现在按版本门控（#69666）；它的 MoE GEMM 写死 SM100 的 FlashInfer 库与 Blackwell 内核名，Rubin（10.7）由 FlashInfer 提供独立的 SM107 模块、内核名和 MMA 形状都不同，现在按架构选（#70185）。Gemma 4 的 head 维度是混合的，批量不变模式关掉 FA4 后自动选后端时没有可用实现，现在退回 Triton（#70234）。SiLU-and-mul 加动态 group-128 FP8 的融合实现因缺少 input_quant_key() 返回而在 CUDA 上从未触发，现在接上（#69778）。\n- **top-k**：logits 宽度到 20 万以上时 top_k_per_row_decode 处理一条长度不足 k 的行要花约 120 微秒、整批取决于最慢一行，现在这类行跳过 split 与 merge 降到约 5 微秒（#65427）。\n\n### 跨平台 / 引擎通用\n- **接口与前端**：Rust 前端上线 /v1/systemone，与前一日的 /v1/decisions 一起把结构化决策接口搬到 Rust 侧（#70077）；/v1/decisions 此前把打分类问题也套用选择题 prompt、读字母 token 的概率，现在 score 类走每个模型自己的打分 prompt（#70020）。Transformers 后端的检查点转换器此前在改名之前匹配，作用域限定在子模型、前缀只有改名之后才存在的转换器永远不会执行，Molmo2 因此加载失败（#69995）。logprobs 与 prompt_logprobs 的前置校验此前只判断是不是 int 或 float，而 Python 里 bool 是 int 的子类，True 和 1.5 都能通过、要到后面才暴露，现在入口就拒（#69334）。扩散模型在 prefill 阶段结束却不产出 token，共享的 prompt logprobs 工作者立即返回已完成的分数，违反调度器「完成分数必须伴随 token 输出」的既有假设，连流水线并行 1 段的参考运行都会断言（#69143）。\n- **线性注意力与调度**：开启前缀缓存时，调度器只有在每个 Mamba 层都能导出检查点时才肯在最后一个 Mamba 块边界切分 prompt；Bailing V2.5 的线性注意力层（Ring-2.5-1T 使用）没声明任何检查点，导致每条长 prompt 都要多跑一步 prefill，现在该层导出对齐模式的检查点（#69244）。\n- **量化**：x86 的量化 MoE 专家此前没把 DeepSeekV3 的 routing 方法列进支持清单，而 LFM2.5-24B-A2B 用的 sigmoid 加 e_score_correction_bias 加分组 top-k 正好是这一档，加载 W8A8 或 W4A16 检查点直接失败（#69889）。专家并行下做 MoE 在线重量化时，某个 rank 可能在遍历完全部 checkpoint 条目前就转完本地专家并释放源参数，而 RoutedExperts.load_weights() 先查参数再判断专家是否属于本 rank，于是报缺 w2_input_scale（#70018）。\n- **多模态**：多个视觉编码器每次前向都对常量位置权重做 bicubic-antialias 插值，目标尺寸与源尺寸不同时纯属重复计算，Ascend 310P 上 CANN 没有预编译的双立方抗锯齿内核、每次还要多花约 120 毫秒；现在加一个共享的有界插值位置嵌入缓存（#70136）。\n- **强化学习与权重传输**：训练端崩溃后如果不先关旧引擎就重连，NCCL 通信器没有 finalizer、每重连一次就多泄漏一份显存，现在初始化前先自行 shutdown（#64335）；稀疏 NCCL 引擎抽出四个传输钩子，让 vllm-ascend 不必整段抄方法（#70341）。\n- **CI 与其它**：测试线程数改按容器 cgroup 配额设置，避免小配额容器一个调度周期就见底（#70356）；DGX Spark 的 MoE 步骤改为可选，它此前把唯一一台 agent 的磁盘写满并堵住队列约一天（#70412）；ROCm 基础镜像升到 10.1 并换用 amd-smi（#62536）。为 MoE 新增专家并行的 all-to-all 后端 mooncake_ep（#58375）。HuggingFace 上的 vllm-project 组织更名为 vllm，仓库里 129 个模型 ID 与链接全部跟改（#70374）。\n\n## 需要关注\n- #68806 直接删掉 gfx942 的原生 QK-norm/RoPE fallback，MiniMax-M3 在 MI300X 上必须走 AITER sparse PA 的正规路径。\n- #64335 修的是每重连一次就泄漏一份 NCCL 通信器与显存，跑强化学习权重同步且训练端会崩溃重启的部署值得优先升级。\n- 两个上游版本兼容修复（#70277、#69666）意味着旧版 nvidia-cutlass-dsl 与 Triton 的组合不再必要，但依赖这些内核的自定义分支需要跟改。\n- HuggingFace 组织改名后，仍写 vllm-project/... 的外部脚本依赖 HF 重定向，建议尽快跟改（#70374）。\n- #70412 让 DGX Spark 的 MoE 内核步骤变成可选，需要覆盖时得手动触发。\n",
   "sig_summaries": {
-    "sig-ci": "9 条，镜像与测试资源治理为主。\n- ROCm 基础镜像升到 10.1、MORI 升到 v1.2.4 以匹配新构建；10.1 移除 rocm-smi 自带 amd-smi，连接器测试与脚本跟着改并加一个 .pth 保证 amd-smi 总能找到（#62536）。\n- 发布镜像的 INSTALL_KV_CONNECTORS 步骤里 LMCache 把 OpenTelemetry 压在 1.40.0 以下，uv 跟随上限降级并撞上 vLLM 自身的 1.45.1 下限，留下需要 SDK 1.45 的 otlp exporter；现在钉住 vLLM 的版本（#67274）。\n- arm64 CPU 镜像此前在干净 agent 上裸 docker build 每次都是冷的，现在复用 registry 缓存加 sccache（#66438）。\n- DGX Spark 的 MoE Kernels 步骤只要 PR 碰到 fused_moe.py 就默认跑，往唯一那台 agent 拉约 33 GB 的 arm64 镜像把磁盘写满，从 11 月 26 日起把该队列连同 main 和 nightly 堵住约一天；现在改为可选（#70412）。\n- torch 的 intra-op 线程数按物理核数起、不看容器 cgroup CPU 配额，112 核宿主机上小配额容器里每个小的并行 CPU 操作都唤醒 112 个线程、一个调度周期内配额见底；现在测试按配额限线程（#70356）。\n- MoE 内核测试关掉每测试后的全局清理，改为对 NEEDS_CLEAN_ENTRY 名单里的文件在测试前清一次 workspace、distributed 与 memory（#70355）。\n- Intel V1 测试的调度条件从 mem 16+ 抬到 24+，16 GiB 的 Arc Pro B50 上某个块校验用例每次都显存不足（#70344）。\n- 按 token 逐头量化的 KV 精度测试在 MI355 上间歇失败，取消跳过 int4 的做法，改为按 dtype 限定与 bf16 相比的对数概率偏移（#69603）。\n- mypy 治理第 7 批把剩余 23 个独立测试目录纳入严格检查，修掉基线上 26 个文件的 279 条诊断（#70036）。\n",
-    "sig-model-performance": "6 条，NVIDIA 与 AMD 各半。\n- **NVIDIA**：Qwen4Exp 新增 SM100 家族 tcgen05 指令的 CUDA 内核，把 hyperconnection 的 down 投影、注入列与 SiLU 融成一次 launch，M 大于 48 时生效、小尺寸仍走此前的 CuTeDSL 内核，B300 上 HC 链路快 1.6% 到 7.5%（#70160）。CuTe DSL 的 mbarrier 原语此前经 NVVM 私有方言生成屏障，新版 nvidia-cutlass-dsl 依赖的上游 MLIR 删掉了该接口、import 阶段就报 AttributeError，改为 llvm.inline_asm 直接内联 PTX（#70277）。Inkling 2 的注意力内核用了 descriptor 的 _reinterpret，上游 Triton 已改名 reinterpret，3.9 下启动即失败，现在按版本门控选择实现（#69666）。Gemma 4 的 head 维度是混合的，批量不变模式关掉 FA4 后自动选后端时没有可用实现，现在退回 Triton（#70234）。\n- **AMD**：MiniMax-M3-MXFP8 在 MI300X 配 AITER sparse PA 时每 rank 都在 warmup 崩，gfx942 的 fallback 假设缓存是 flash 布局、transpose 之后 split 直接抛 not enough values to unpack，本次删掉这条 fallback（#68806）。top_k_per_row_decode 此前对长度不足 k 的行也要走完 split 与 merge，一条短行约 120 微秒并拖慢整批，现在这类行直接跳过、降到约 5 微秒，MI355X 上 k=1024 提速 2.2 到 2.7 倍、k=2048 提速 3.25 到 3.45 倍（#65427）。\n",
-    "sig-core": "5 条。\n- Rust 前端开始提供 /v1/systemone，与 /v1/decisions 一起把结构化决策接口搬到 Rust 侧（#70077）。\n- /v1/decisions 此前把打分类问题也套用选择题 prompt 再读字母 token 的概率，结果与模型原生打分方式不符；现在 score 类问题走每个生成模型自己的打分 prompt，概率向量与 /v1/systemone 对齐（#70020）。\n- Transformers 后端的检查点转换器此前在改名之前匹配，作用域限定在子模型、checkpoint 前缀只有改名之后才存在的转换器永远不会执行，Molmo2 用 model_impl=transformers 加载就失败（#69995）。\n- CompilationConfig 的 level 字段早已改名 mode，但 _skip_none_validation 的字段列表里还挂着不存在的 level，报错文案也仍写「where the level is set」（#51621）。\n- ROCm 上为支持 torch.profiler 的 GPU trace 而在 import torch 之前用 RTLD_GLOBAL 提升 libtorch_cpu.so，副作用是无条件影响其它工具的符号解析；现在 HSA_TOOLS_LIB 已设置时跳过提升（#64752）。\n",
-    "sig-rl": "2 条，权重传输的资源与可扩展性。\n- 训练端崩溃之后如果不先调 /shutdown_weight_transfer_engine 就直接重连一个还在跑的 server，NCCL 与 sparse NCCL 引擎的 init_transfer_engine 会用新通信器覆盖 model_update_group，旧的从不销毁，而 PyNcclCommunicator 又没有 finalizer，于是旧通信器连同它占的 GPU 显存在每个 worker 上一直留着、每重连一次多一份；现在两个引擎在初始化前先调用自己的 shutdown（#64335）。\n- SparseNCCLWeightTransferEngine 把初始化校验、rendezvous 清理和批量稀疏广播/接收的编排都写在方法体里，还直接调 torch.cuda.current_stream，像 vllm-ascend 的 SparseHCCL 系列想复用这套逻辑就只能整段抄方法或 monkey-patch；本次抽出四个传输钩子（#70341）。\n",
-    "sig-quantization": "1 条。SiLU-and-mul 加动态 group-128 FP8 的融合实现 silu_and_mul_per_block_quant 早就注册在 SiluAndMul 配 kFp8Dynamic128Sym 上，但在 CUDA 上从来没触发过：缺少 linear 的 input_quant_key() 返回，get_input_quant_key() 一直是 None，量化只能由 down_proj 自己再做一遍。本次让 CUTLASS 块量化路径报出这个 key，融合才真正生效（#69778）。\n",
-    "sig-large-scale-serving": "1 条。为 MoE 模型新增专家并行的 all-to-all 通信后端 mooncake_ep，此前已有 DeepEP、NIXL-EP、MoonEP 等模式，这次照同样方式注册进 A2A 后端登记表；该后端已在 SGLang 集成，作者希望在评审里讨论后续演进路径（#58375）。\n",
+    "sig-model-performance": "12 条，NVIDIA 内核与平台适配最集中。\n- **NVIDIA**：Qwen4Exp 用 SM100 家族 tcgen05 指令把 hyperconnection 的 down 投影、注入列与 SiLU 融成一次 launch，M 大于 48 生效、B300 上快 1.6% 到 7.5%（#70160），跟进的三处改动把 hc_up_gate_mix 按 warp 分角色、warp 0 不等 PDL 就预取静态权重（#70329）。QSA 稀疏注意力在 fp8 KV 缓存下 Q 仍是 BF16、进不了只吃 FP8 Q 的 FlashInfer PrimTS 内核，现在一律转 FP8（#70349）。DFlash/DSpine 草稿的融合 GDN decode 内核验证窗口从 9 提到 16 token（#70253）。CuTe DSL 的 mbarrier 改内联 PTX，避开上游 MLIR 删掉的 NVVM 私有方言接口（#70277）。Inkling 2 按 Triton 版本选择 descriptor 的 reinterpret 接口，修掉 3.9 下启动即失败（#69666）；其 MoE GEMM 按架构选 FlashInfer 模块，Rubin 用独立的 SM107（#70185）。Gemma 4 批量不变模式退回 Triton（#70234）。top_k_per_row_decode 让长度不超过 k 的行跳过 split 与 merge，MI355X 上 k=1024 提速 2.2 到 2.7 倍、k=2048 提速 3.25 到 3.45 倍（#65427）。\n- **AMD**：ROCM_SEGMENTED_ATTN 从头维 256 扩到 512 并给 gfx12 加原生 FP8 路径，覆盖 Gemma 4 在 RDNA 上的混合布局（#62666）；删掉 MiniMax-M3 在 gfx942 上会把 warmup 打崩的原生 QK-norm/RoPE fallback（#68806）。\n- **调度**：Bailing V2.5 的线性注意力层导出对齐模式的 prefill 检查点，此前每条长 Ring-2.5 prompt 都要多跑一步 prefill（#69244）。\n",
+    "sig-ci": "9 条。\n- ROCm 基础镜像升 10.1、MORI 升 v1.2.4；10.1 移除 rocm-smi 自带 amd-smi，连接器测试与脚本跟着改并加 .pth 保证找得到（#62536）。\n- 发布镜像装 KV 连接器时 LMCache 把 OpenTelemetry 压在 1.40.0 以下，uv 跟随上限降级撞上 vLLM 的 1.45.1 下限，留下需要 SDK 1.45 的 otlp exporter（#67274）；arm64 CPU 镜像改走 registry 缓存加 sccache，此前在干净 agent 上每次都是冷构建（#66438）。\n- DGX Spark 的 MoE Kernels 步骤只要 PR 碰到 fused_moe.py 就默认跑，往唯一那台 agent 拉约 33 GB 的 arm64 镜像把磁盘写满，从 11 月 26 日起把该队列连同 main 和 nightly 堵住约一天，现在改为可选（#70412）。\n- torch 的 intra-op 线程数按物理核数起、不看容器 cgroup CPU 配额，112 核宿主机上小配额容器里一个调度周期配额就见底、整个进程被 throttle（#70356）；MoE 内核测试的全局清理改为按名单在测试前清一次（#70355）；Intel V1 测试的调度条件从 16+ GiB 抬到 24+，修掉 Arc Pro B50 上稳定显存不足（#70344）。\n- 按 token 逐头量化的 KV 精度测试在 MI355 上间歇失败，改为按 dtype 限定与 bf16 相比的对数概率偏移而不是跳过 prompt（#69603）。\n- mypy 治理第 7 批把剩余 23 个独立测试目录纳入严格检查，修掉基线上 26 个文件的 279 条诊断（#70036）。\n",
+    "sig-core": "7 条。\n- Rust 前端上线 /v1/systemone，与 /v1/decisions 一起把结构化决策接口搬过去（#70077）；/v1/decisions 的打分类问题此前套用选择题 prompt 读字母概率，现在走每个生成模型自己的打分 prompt，与 /v1/systemone 对齐（#70020）。\n- Transformers 后端的检查点转换器此前在改名之前匹配，作用域限定在子模型、前缀只有改名之后才存在的转换器永远不会执行，Molmo2 用 model_impl=transformers 加载就失败（#69995）。\n- logprobs 与 prompt_logprobs 的入口校验此前只判断 int/float，而 Python 里 bool 是 int 的子类、float 含小数，True 与 1.5 都能通过（#69334）。\n- 扩散模型在 prefill 阶段结束却不产出 token，共享的 prompt logprobs 工作者立即返回已完成的分数，违反调度器「完成分数必须伴随 token 输出」的假设，流水线并行 1 段的参考运行会断言（#69143）。\n- ROCm 上为支持 torch.profiler 的 GPU trace 而用 RTLD_GLOBAL 提升 libtorch_cpu.so 的逻辑，会无条件影响其它工具的符号解析；现在 HSA_TOOLS_LIB 已设置时跳过（#64752）。\n- CompilationConfig 的 level 字段早已改名 mode，但校验器字段列表与报错文案里还留着 level（#51621）。\n",
+    "sig-large-scale-serving": "3 条，都在 UMBP 与 MoE 后端。\n- MiniMax M3 的解码路径此前拒绝 UMBP 这类连接器，KV 缓存卸载无法与单内核 decode 组合；现在按 canonical-KV 的连接器能力方案放行（#68646）。\n- UMBP 的按哈希粒度查找向每个 rank 询问所有被探测对象，8 rank 的 Kimi K3 上一次长 prompt 查找发数万个键、嵌入式模式下还逐个 rank 串行询问、同步查找阻塞调度；现在先向第一个 rank 取交集再收敛（#67943）。\n- 为 MoE 新增专家并行的 all-to-all 后端 mooncake_ep，此前已有 DeepEP、NIXL-EP、MoonEP，该后端已在 SGLang 集成（#58375）。\n",
+    "sig-quantization": "3 条。\n- SiLU-and-mul 加动态 group-128 FP8 的融合实现 silu_and_mul_per_block_quant 早就注册在内核库里，但缺少 linear 的 input_quant_key() 返回，在 CUDA 上从来没触发过，量化只能由 down_proj 再做一遍（#69778）。\n- x86 的量化 MoE 专家没把 DeepSeekV3 的 routing 方法列入支持清单，LFM2.5-24B-A2B 用的 sigmoid 加 e_score_correction_bias 加分组 top-k 正对应这一档，加载 W8A8 或 W4A16 检查点直接失败（#69889）。\n- 专家并行下做 MoE 在线重量化时，某个 rank 可能在遍历完全部 checkpoint 条目前就转完本地专家并释放源参数，而 RoutedExperts.load_weights() 先查参数再判断归属，于是报缺 w2_input_scale；现在重量化激活时先按归属跳过（#70018）。\n",
+    "sig-omni": "1 条。多个视觉编码器每次前向都要对常量位置权重做 bicubic-antialias 插值，目标尺寸与源尺寸不同时纯属重复计算；Ascend 310P 上 CANN 没有预编译的双立方抗锯齿内核，每次调用还要多花约 120 毫秒。现在在 vision.py 里加一个共享的有界插值位置嵌入缓存（#70136）。\n",
+    "sig-rl": "2 条。\n- 训练端崩溃后如果不先调 /shutdown_weight_transfer_engine 就重连还在跑的 server，NCCL 与 sparse NCCL 引擎会用新通信器覆盖 model_update_group，旧的从不销毁，而 PyNcclCommunicator 没有 finalizer，旧通信器连同显存在每个 worker 上一直留着、每重连一次多一份（#64335）。\n- SparseNCCLWeightTransferEngine 把初始化校验、rendezvous 清理与批量稀疏广播编排全写在方法体里、还直接调 torch.cuda.current_stream，vllm-ascend 那样的后端只能整段抄方法或 monkey-patch；本次抽出四个传输钩子（#70341）。\n",
     "other": "1 条。HuggingFace 上的 vllm-project 组织更名为 vllm，本次把测试、CI 配置、文档、示例里共 129 个 vllm-project 模型 ID 以及 hf.co 的组织与合集链接全部改成新名，避免依赖 HF 的重定向（#70374）。\n"
   },
   "commits": [
+    {
+      "sha": "162277e73f2562d040c35d3677f296bc4379b3b9",
+      "comment": "此前 #58387 给 Nemotron 扩散模型加支持时埋下问题：扩散生成在 prefill 阶段结束却不产出 token，而共享的 prompt logprobs 工作者会立即返回已完成的分数，违反调度器「完成分数必须伴随 token 输出」的既有假设，连流水线并行 PP=1 的参考运行都会断言失败。合入前的测试只覆盖生成 token 的 logprobs，PP 等价性子集又排除了 Nemotron，直到可选的 nightly 全架构扫描请求 prompt logprobs 才暴露。这次改为扩散调度器子类把这些分数暂存到首个带 token 的输出为止，保持既有输出与首 token 时延语义不变，并补上 Nemotron 调度与 PP 等价性回归测试。",
+      "sig": "sig-core",
+      "sig_reason": "修复落在 v1 核心调度器的 prompt logprobs 契约上。",
+      "tags": [
+        "bugfix",
+        "medium-risk",
+        "scheduler",
+        "prompt-logprobs",
+        "diffusion"
+      ],
+      "pr_number": 69143
+    },
+    {
+      "sha": "d9a5e16ca21bc3bbf32c5c544fb714c4d8e6dfa0",
+      "comment": "此前 ROCm 上的 MiniMax M3 解码路径拒绝 UMBP 这类连接器，KV 缓存卸载无法与单内核 decode 组合使用。这次沿用 #65525 的 canonical-KV 连接器能力方案，让 M3 专用 decode 与 M3.1 整层单内核 decode 支持 UMBP KV 缓存卸载：接受能保证 canonical KV 还原的连接器，继续拒绝没有该保证的；MultiConnector 的每个子连接器都要满足同一保证；共享专家融合的校验改到 MoE 层上做，避免误拒有效的融合配置。M3 与 M3.1 统一用既有的 --monokernel 开关。验证在 4 张 AMD Instinct MI350X（gfx950）以张量并行 TP=4 跑通精度测试，覆盖嵌入式与独立部署两种 UMBP，另更新 Buildkite 测试清单与使用文档。",
+      "sig": "sig-large-scale-serving",
+      "sig_reason": "主旨是 UMBP KV 缓存卸载连接器的能力开通。",
+      "tags": [
+        "feature",
+        "medium-risk",
+        "umbp",
+        "kv-offloading",
+        "rocm",
+        "minimax"
+      ],
+      "pr_number": 68646
+    },
+    {
+      "sha": "c5cd1ed2d526c29a7aa179348c014bc1c1f0bd89",
+      "comment": "此前 UMBP 的按哈希粒度查找会向每个 rank 询问所有被探测的对象，但调用方只关心是否所有 rank 共同持有某个对象，而且多数被探测位置其实什么都没有。在 8 rank 的 Kimi K3 部署上，一次长 prompt 查找要发送数万个键，嵌入式模式下调度器还会逐个串行询问各 rank 的查找 socket，同步查找因此阻塞调度所有应答之和的时间。这次改为先向第一个 rank 询问全部对象，再只就它持有的对象询问其余 rank；按对象保留各自的键数，因为张量并行复制组每对象只存一个键而其他组每 rank 一个；第一个 rank 答不上来的对象照旧留为未知。请求查找的异步与同步路径、写入前和驱逐前的驻留检查都改用该策略，并补了三组单元测试。",
+      "sig": "sig-large-scale-serving",
+      "sig_reason": "优化 UMBP 连接器调度器侧的多 rank 查找开销。",
+      "tags": [
+        "performance",
+        "medium-risk",
+        "umbp",
+        "kv-connector",
+        "scheduler"
+      ],
+      "pr_number": 67943
+    },
+    {
+      "sha": "88c83af2eee82185a12286737396ad58c296968e",
+      "comment": "此前 ROCm 的可选分段注意力后端只支持到头维 D=256，覆盖不了 Gemma 4 在 RDNA 上 D=256/D=512 混合的注意力布局。这次把 ROCM_SEGMENTED_ATTN 扩展到 D=512，并改进 fp8 KV 缓存 dtype 下的配置选择，为 gfx12 新增原生 FP8 转 BF16 的转换模式。在两张 Radeon AI PRO R9700 上测八轮对话负载，对比自动选择的 TRITON_ATTN 基线，12B 模型每请求输出吞吐提升 1.68-2.83 倍，26B-A4B 为 1.60-2.50 倍。同时把分段注意力家族的架构门控从 on_gfx1x() 换成 on_rdna()，保留仅 gfx12 可用的 FP8 限制，并补充自动调优预热、后端选择与内核正确性测试。",
+      "sig": "sig-model-performance",
+      "sig_reason": "主旨是注意力内核扩展维度带来的解码吞吐性能提升。",
+      "tags": [
+        "performance",
+        "medium-risk",
+        "rocm",
+        "attention-kernel",
+        "gemma",
+        "fp8"
+      ],
+      "pr_number": 62666
+    },
+    {
+      "sha": "3a0b7f12c15e6f23ca96ba5010bfc79561d1d12d",
+      "comment": "此前 Inkling 2 的混合专家 MoE GEMM 初始化固定用 SM100 的 FlashInfer 库并写死 Blackwell 内核名。Rubin（计算能力 10.7）由 FlashInfer 提供独立的 SM107 模块，内核名和 MMA 形状都不同，于是加载时报缺库或选内核失败。这次按计算能力 10.7 选择 SM107 的 FlashInfer MoE 模块，新增覆盖 NVFP4 与 MXFP8、六种 token tile 尺寸的 _KERNELS_SM107 表；原有 Blackwell 表、布局校验和零 workspace 要求保持不变，并在支持模型文档里说明 Rubin 的自动内核选择。在 Rubin 上用 FlashInfer 0.7.4、Torch 2.16.0.dev 验证，含数值参考比对在内的 77 项 MoE 测试通过，另有注意力 reinterpret 修复依赖 #69666。",
+      "sig": "sig-model-performance",
+      "sig_reason": "正确性 bug 的修复落点在 GEMM 内核侧的平台分发。",
+      "tags": [
+        "bugfix",
+        "low-risk",
+        "moe",
+        "gemm",
+        "flashinfer",
+        "rubin"
+      ],
+      "pr_number": 70185
+    },
+    {
+      "sha": "8a60de0605eaf0490a0784d47d29b3ae37cc8a1d",
+      "comment": "此前多个视觉编码器每次前向都要对常量位置权重做 bicubic-antialias 插值，目标尺寸与源尺寸不同时纯属重复计算，在 Ascend 310P 上 CANN 没有预编译的双立方抗锯齿内核，每次调用还要多花约 120 ms。这次在 vision.py 里加一个共享的有界插值位置嵌入缓存，让 ImageEncoderViT、DeepCLIP 视觉嵌入和 Step3 视觉嵌入都缓存 get_abs_pos 的插值结果，输出保持逐位一致，每个缓存分辨率约占用 3.4 MiB。在 Ascend 910 上实测：SAM 64 到 48 从 0.410 ms 降到 0.0011 ms，DeepCLIP 16 到 10 从 0.221 ms、Step3-VL 52 到 36 从 0.788 ms 同样降到 0.0011 ms。权重重载场景的安全性也做了处理，并补 CUDA/ROCm/XPU 平台接口与 DeepSeek-OCR 测试。",
+      "sig": "sig-omni",
+      "sig_reason": "改动主体在视觉编码器的位置嵌入计算路径。",
+      "tags": [
+        "performance",
+        "low-risk",
+        "vision-encoder",
+        "pos-embed-cache",
+        "ascend"
+      ],
+      "pr_number": 70136
+    },
+    {
+      "sha": "12aa0b19f8a5f80c4a4afe549fd62385a2bba5c8",
+      "comment": "此前在 --kv-cache-dtype fp8 下，Qwen4Exp 的 QSA 注意力在 NVIDIA GPU 上查询 Q 仍是 BF16，进不了只接受 FP8 缓存配 FP8 Q 的 FlashInfer PrimTS 内核。这次不加开关，FP8 缓存时 prefill 与 decode 一律使用 FP8 Q，disable_flashinfer_q_quantization 与 use_prefill_query_quantization 对 QSA 不再适用，BF16 缓存仍用 BF16 Q，AMD 路径不变。sm_100/103 的 prefill 切到 FlashInfer 后，每个 QSA 层比 Triton 快 2.6-3.9 倍，8K prefill 整步时间降 10.8%。Triton 内核同步适配 FP8 Q：qsa_fp8.py 服务 sm_100/103 的 decode，qsa.py 服务其余 GPU，在 B300、H200、RTX PRO 6000 上与基线持平或大 batch 快 1.1-1.4 倍。融合的 qsa_prepare 直接写出 FP8 Q，不增加额外内核启动。",
+      "sig": "sig-model-performance",
+      "sig_reason": "主旨是 QSA 注意力 prefill 与 decode 内核的性能改动。",
+      "tags": [
+        "performance",
+        "medium-risk",
+        "attention-kernel",
+        "fp8",
+        "qwen4exp",
+        "flashinfer"
+      ],
+      "pr_number": 70349
+    },
+    {
+      "sha": "d9c167204953cfa654e512b96453524f756e64e6",
+      "comment": "此前开启前缀缓存时，调度器只有在每个 Mamba 层都能导出检查点时才肯在最后一个 Mamba 块边界切分 prompt。Bailing V2.5 的线性注意力层（Ring-2.5-1T 使用）没有声明任何检查点，导致每条长 Ring-2.5 prompt 都要多跑一步 prefill。这次让该层导出对齐模式的 prefill 检查点：该层 prefill 本来就逐请求执行，有检查点的请求把 lightning attention prefill 拆成两段，先到检查点偏移、再从中间状态继续跑剩余部分，中间状态复制进检查点块。由于该状态与旧方案多跑一步调度器算出的结果相同，任意偏移都可用，层直接声明对齐为 1。BailingLinearAttentionMetadataBuilder 相应构建元数据，配套更新 lightning attention 内核测试与线性注意力后端。",
+      "sig": "sig-model-performance",
+      "sig_reason": "线性注意力 prefill 路径优化，省去多余的整步 prefill。",
+      "tags": [
+        "performance",
+        "medium-risk",
+        "linear-attention",
+        "prefix-caching",
+        "mamba",
+        "bailing"
+      ],
+      "pr_number": 69244
+    },
+    {
+      "sha": "c6dbe55260baa2195983184e4287ff7da3a003d6",
+      "comment": "这是 #70160 合入后的跟进，对 Qwen4Exp 的 hyperconnection 链做三处内核级改动。第一，重构 SM100 的 hc_up_gate_mix 内核，让每个 warp 只承担一种角色：warp 0 无需等待 PDL 就预取静态的 w_up tile，warp 1 和 3 产出 lowrank 与 xn（受 PDL 门控），warp 2 发射 tcgen05 矩阵乘，warp 4 管理 epilogue 的 TMEM；生产者循环改用 elect-sync 谓词发指令，不再在循环里逐次选单线程。数学不变，输出逐位一致。第二，hc_combine_norm 把触发 PDL 依赖方的时机提前到刚过等待点、归约归一化之前，使下投影在任何 M 下都能与 combine 重叠，PDL 即程序化依赖启动的内核重叠机制。第三，SM100 的 hc_down_silu 内核接管阈值从 M 大于 48 降到 M 不小于 9，更早替换 CuTeDSL 实现。",
+      "sig": "sig-model-performance",
+      "sig_reason": "CUDA 内核重构与启动重叠的纯性能改动。",
+      "tags": [
+        "performance",
+        "medium-risk",
+        "cuda-kernel",
+        "pdl",
+        "hyperconnection",
+        "qwen4exp"
+      ],
+      "pr_number": 70329
+    },
+    {
+      "sha": "cfbc42099afeb092a682d5344b86facbf883dac4",
+      "comment": "此前 x86 的量化 MoE 专家没有把 DeepSeekV3 列入支持的 routing 方法，而 LFM2.5-24B-A2B 用 sigmoid 加 e_score_correction_bias 加分组 top-k 路由，正对应这一方法，加载 W8A8 或 W4A16 checkpoint 直接报「没有 Int8 MoE 后端支持该部署配置」。这次给 CPUExpertsInt4、CPUExpertsInt8 和 ZenCPUExpertsInt8 的 _supports_routing_method() 加上 DeepSeekV3，路由已在 apply() 之前由 CPURouter 完成，只需改允许清单；ZentorchExpertsWNA16 在 apply() 内部路由，还要在 _ROUTING_SCORING 里补一条 sigmoid 加 True 的打分项。Arm/Power、FP8 与 MXFP4 专家不动，并补了 CPU fused MoE 与 Zentorch DA8W4 量化测试。",
+      "sig": "sig-quantization",
+      "sig_reason": "改动是 x86 int4/int8 量化专家后端的支持清单。",
+      "tags": [
+        "bugfix",
+        "low-risk",
+        "cpu",
+        "moe",
+        "int8",
+        "zentorch"
+      ],
+      "pr_number": 69889
+    },
+    {
+      "sha": "34de807b7dbd6053552ae1d4a76329121374a850",
+      "comment": "此前在专家并行 EP 下做 MoE 在线重量化时，某个 rank 可能在遍历完全部 checkpoint 条目前就转完本地专家并释放源参数。RoutedExperts.load_weights() 又是先查参数再判断专家是否属于本 rank，于是出现「层没有参数 w2_input_scale」之类的 AttributeError 崩溃。这次改为在重量化激活时，参数查找之前就跳过非本地且单独按名字命名的专家条目，同时保留源量化方法要求每个 rank 都持有的 input scale。融合的 checkpoint 条目和普通加载路径不受影响，与 #64987 不同，该修复不要求 checkpoint mapper 使用 rank 本地变换。改动集中在 routed_experts.py，并补了在线量化的回归测试。",
+      "sig": "sig-quantization",
+      "sig_reason": "bug 修复落点在 MoE 在线重量化的加载路径。",
+      "tags": [
+        "bugfix",
+        "medium-risk",
+        "moe",
+        "online-quantization",
+        "expert-parallel"
+      ],
+      "pr_number": 70018
+    },
+    {
+      "sha": "70b67cf80585b671b57ea748232ff6c68e7ba4d7",
+      "comment": "此前 block-16 的 DFlash/DSpine 草稿模型在验证窗口超过 9 token 时，会退回 Triton 的 delta-rule 加门控 RMSNorm 分离内核路径。这次把融合的 GDN（门控 delta 网络）decode 内核验证窗口从 9 提到 16 token，支持 FP32、BF16 与 FP16 递归状态。在 4 和 9 token 时输出与状态和基础内核逐位一致，内核时间差异在 3% 以内（RTX A6000，未做 V 拆分）。Qwen3.5-9B 配 block-16 草稿模型（15 个草稿）在单张 A6000 上，并发 1、4、16 的输出吞吐比回退路径分别高 1.6%、2.9%、1.2%，该卡收益不大。16 token 时 FP32 状态在 1 到 4 请求下比两个主要回退内核快 8-9%，64 请求大致持平，每个 GDN 层少 8 次 GPU 启动。属 #69375 的一部分。",
+      "sig": "sig-model-performance",
+      "sig_reason": "主旨是融合 decode CUDA 内核的窗口扩展与吞吐收益。",
+      "tags": [
+        "performance",
+        "medium-risk",
+        "cuda-kernel",
+        "gdn",
+        "speculative-decoding",
+        "mtp"
+      ],
+      "pr_number": 70253
+    },
+    {
+      "sha": "6b4248ecf24eee659d35b041d9a84d0eedcd73ed",
+      "comment": "此前 CompletionRequest 的 check_logprobs 前置校验只判断是否为 int 或 float。Python 里 bool 是 int 的子类，float 又包含小数，所以 True、False 和 1.5、-0.5 这类值都能通过校验，要到后面才暴露问题。这次让 prompt_logprobs 与 logprobs 在入口就拒绝布尔值和非整数浮点，统一抛出「字段必须是整数」的 VLLMValidationError 报错。补了覆盖两个浮点与布尔场景的参数化单元测试，本地跑 test_completion_error.py 相关用例 18 项通过。影响面限于 OpenAI 兼容补全接口的入参校验。",
+      "sig": "sig-core",
+      "sig_reason": "OpenAI 兼容接口协议层的入参校验修复。",
+      "tags": [
+        "bugfix",
+        "low-risk",
+        "openai-frontend",
+        "validation",
+        "logprobs"
+      ],
+      "pr_number": 69334
+    },
     {
       "sha": "c2c0b040278f9467048251d11d3200842abbfe96",
       "comment": "训练端崩溃之后如果不先调 /shutdown_weight_transfer_engine 就直接重连一个还在跑的 server，NCCL 和 sparse NCCL engine 的 init_transfer_engine 会用新通信器覆盖 model_update_group，旧的从不销毁。PyNcclCommunicator 又没有 finalizer，于是旧通信器和它占的 GPU 显存在每个 worker 上一直留着，每重连一次多一份。这个 PR 让两个 engine 在初始化前先调用自己的 shutdown()，同时补上 tests/distributed/test_weight_transfer.py 和权重更新文档。报告方 Halo 连长时间运行的 vLLM server 时踩过，目前在自己的 vLLM 镜像里打补丁顶着。作者也说明了 #40646 试过同样修复但被本人关闭，#61060 只加了显式 shutdown、没管重复初始化这条路。",

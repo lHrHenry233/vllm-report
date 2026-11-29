@@ -1,0 +1,124 @@
+{
+  "date": "2026-11-29",
+  "repo": "vllm-project/vllm",
+  "generated_at": "2026-11-29T15:58:30+08:00",
+  "daily_summary": "## 今日概览\n7 条（周日，抓于下午，量很小）。三件事。一是 AMD 的消费级显卡拿到 KV 压缩支持：Octave KV 缓存此前没有 RDNA4 路径，显存吃紧的 Radeon 卡撑不住长历史或多并发，这次新增原生 HIP 内核覆盖稠密注意力与 Qwen 稀疏注意力，K3V4 格式下每个 token 每个 KV head 占 248 字节，而 BF16 要 1024、FP8 要 512（#67844）。二是 ROCm 上的专家并行负载均衡补齐：DeepSeek-V4.1 用 aiter_mega_moe 时 --enable-eplb 此前被直接拒绝，现在打开，AgentX 负载并发 512 下 p90 交互性比关闭负载均衡高 5.2% 到 6.4%（#70258）；重排判定改成逐层测量不均衡度，此前把所有 MoE 层加总再判断会让单层热点互相抵消（#70343）。三是强化学习的 /pause?mode=keep 会清掉多模态处理器缓存，而排队请求还攥着指向这块缓存的句柄，配共享内存缓存时下一张图片直接覆盖它的输入、把引擎打死（#70421）。\n\n## 今日重点\n\n### AMD / ROCm\n- **KV 压缩**：csrc/attention/octave_rdna4 下新增原生 HIP 内核，目标架构 gfx1200 与 gfx1201，是 Octave KV 与相关 RFC 的延续，20 个文件、+8280/-178；原有的三种缓存格式都支持，激活可以是 FP16 或 BF16，分组查询注意力与补齐过的 head、rotary 维度也能用。容量收益明显（K3V4 每 token 每 KV head 248 字节），代价是服务速度仍是取舍；gfx1201 上文本、图像输入与计算图捕获回放已验过，gfx1200 目前只有编译覆盖（#67844）。\n- **专家并行负载均衡**：DeepSeek-V4/V4.1 在 ROCm 用 aiter_mega_moe 时此前拒绝 --enable-eplb，等于拿不到负载均衡，而 NVIDIA 侧的 DeepGEMM MegaMoE 已支持；现在打开，任意冗余专家数都能用、在线重排后输出仍正确、GSM8K 不变，AgentX 并发 512 下 p90 交互性高 5.2%（冗余 0）与 6.4%（冗余 8），单卡吞吐高 4.6% 与 2.0%（#70258）。重排触发判定此前把所有 MoE 层的负载加总再看不均衡度，不同 rank 上的单层热点因此互相抵消、第一次重排之后几乎不再触发；现在逐层测量，预计收益不足 5% 的仍然跳过，DeepSeek-V4.1-Flash 在 8 路数据并行加专家并行的离线回放里端到端吞吐高 15.7%（旧判定是 13.9%）（#70343）。\n\n### NVIDIA\n- 稀疏索引器取 top-k 的后端默认档此前会先把 BF16 的多查询注意力 logits 转成 FP32 再用 top_k_per_row_prefill 排序；现在在 SM100 与 SM103 上直接走 DeepSelect，decode、显式指定后端和批量不变模式都不变，顺带修了整行 NaN 时返回越界索引的问题、与稀疏路径一致（#66352）。\n\n### 跨平台 / 引擎通用\n- **强化学习**：/pause?mode=keep 此前会清掉多模态处理器缓存，而排队中的请求还攥着指向这块缓存的句柄；配 --mm-processor-cache-type shm 时后果更重——下一张图片复用同一块共享内存把输入覆盖掉，等这些请求被调度就抛数据已失效的错误并升级成 EngineDeadError 打死引擎。现在 keep 暂停不再让共享内存句柄失效，默认 clear_cache=True 的行为照旧（#70421）。\n- **前端与分词**：DeepSeek V4.1 的渲染与分词改与官方 recipe 对齐，把渲染后的 prompt 建模成纯文本加显式特殊记号的字节区间，用户消息里出现的 think、用户、图像标记和分隔符按普通字符编码，而不是当成特殊记号；作者同时在 PR 里留了两个待确认问题，Rust 渲染器遇到图像特殊记号仍是直接返回 400，本次只改 Python（#68468）。\n- **CI**：DeepCLIP 与 Step3 位置编码缓存测试在 H200 的多模态分片上偶发失败，根因是测试里两处 patch 卷积的参数没初始化、缓存前向与参考前向拿到的权重不确定，加 4 行初始化后精确输出比对得以稳定（#70558）。\n\n## 需要关注\n- RDNA4 的 Octave KV 目前只在 gfx1201 上做过运行验证，gfx1200 仅编译覆盖，容量与速度仍是取舍（#67844）。\n- /pause?mode=keep 此前会把依赖共享内存的多模态缓存打爆，跑 RL 权重更新且用 shm 缓存的部署应尽快升级（#70421）。\n- DeepSeek 特殊记号的语义对齐只改了 Python 侧，Rust 渲染器行为仍不一致，混用两套前端时结果可能不同（#68468）。\n",
+  "sig_summaries": {
+    "sig-quantization": "1 条，但分量很重。Octave KV 缓存此前没有 RDNA4 支持，显存小的 Radeon 显卡撑不住长历史或多并发请求；这次在 csrc/attention/octave_rdna4 下新增原生 HIP 内核，覆盖稠密注意力与 Qwen 稀疏注意力，目标架构 gfx1200 与 gfx1201，20 个文件、+8280/-178。原有的三种缓存格式都支持，激活可以是 FP16 或 BF16，分组查询注意力与补齐过的 head、rotary 维度也能用。容量上 K3V4 格式每个 token 每个 KV head 占 248 字节，BF16 要 1024、FP8 要 512；代价是服务速度仍是取舍。gfx1201 已验过文本、图像输入与默认的计算图捕获回放，gfx1200 目前只有编译覆盖（#67844）。\n",
+    "sig-large-scale-serving": "2 条，ROCm 的专家并行负载均衡。\n- DeepSeek-V4.1 在 ROCm 用 aiter_mega_moe 后端时，--enable-eplb 此前被直接拒绝，等于拿不到专家并行负载均衡，而 NVIDIA 侧的 DeepGEMM MegaMoE 已经支持；现在打开这条路径，任意冗余专家数都能用、在线重排专家之后输出仍正确、GSM8K 不变。AgentX 负载并发 512 实测 p90 交互性比关闭负载均衡高 5.2%（冗余 0）和 6.4%（冗余 8），单卡吞吐高 4.6% 和 2.0%；负载均衡关掉时 MegaMoE 路径完全不变（#70258）。\n- 重排触发判定此前把所有 MoE 层的负载加总再看不均衡度，不同 rank 上的单层热点在这一步互相抵消，第一次重排之后几乎不再触发；现在逐层测量，能修好单层不均衡的重排会放行、预计收益不足 5% 的仍然跳过。Qwen3-30B-A3B 在 8 路数据并行加专家并行下两种判定的位置上新均衡度 0.80 对旧 0.76，DeepSeek-V4.1-Flash 的离线回放端到端吞吐高 15.7%（旧开关 13.9%），GSM8K 不变（#70343）。\n",
+    "sig-model-performance": "1 条。稀疏索引器取 top-k 的后端默认是 auto，这一档下 prefill 此前会先把 BF16 的多查询注意力 logits 转成 FP32、再用 top_k_per_row_prefill 排序，而 deep_select 这档早已可用。现在 auto 在 SM100 与 SM103 上直接走 DeepSelect，decode、显式指定后端和批量不变模式都不变；稠密路径顺带修了一处 NaN 处理，整行都是 NaN 时返回 -1 而不是越界索引，与稀疏路径的做法一致（#66352）。\n",
+    "sig-rl": "1 条。强化学习用的 /pause?mode=keep 此前会把多模态处理器缓存清掉，而排队中的请求手上还攥着指向这块缓存的句柄。配 --mm-processor-cache-type shm 时后果更重：下一张图片复用同一块共享内存，把排队请求的输入覆盖掉，等它们被调度就抛出输入数据已修改或失效的错误，接着升级成 EngineDeadError 把引擎打死。本次让 keep 暂停不再让共享内存句柄失效；默认 clear_cache=True 时行为照旧，仍会抢占正在运行的请求并清掉前缀缓存与编码器缓存，RL 的权重更新依赖这个语义（#70421）。\n",
+    "sig-core": "1 条。DeepSeek 的官方 recipe 0.2.0 把一个渲染后的 prompt 建模成纯文本加上显式特殊记号的字节区间，编码时先把追加进词表的那部分记号摘掉；因此用户消息或被读到的内容里出现 think 标记、用户标记、图像标记和分隔符时，它们应当按普通字符编码。vLLM 的 Python 侧此前会把这些串当成特殊记号，本次改分词器与渲染器共 5 个文件与 recipe 对齐，并补了分词与 scale_out 渲染两处测试。作者在 PR 里留了两个待确认问题：这种对齐是否该进 vLLM；Rust 渲染器遇到图像特殊记号仍直接返回 400，本次只改 Python（#68468）。\n",
+    "sig-ci": "1 条。DeepCLIP 与 Step3 位置编码缓存的测试是前几日的改动引入的，在 H200 的多模态分片上偶发失败：测试里两处 patch 卷积的参数没有初始化，缓存前向与参考前向拿到的权重不确定。本次加 4 行把参数初始化好，让两条前向共用同一份权重，精确输出比对与原有的缓存复用、权重重载断言都保留（#70558）。\n"
+  },
+  "commits": [
+    {
+      "sha": "87d2ad0e7e80d84105cc927efe0e1af77fd1c70c",
+      "comment": "DeepCLIP 和 Step3 位置编码缓存的测试是 #70136 引入的，在 #70011 的 H200 多模态分片上偶发失败。根因是测试里两处 patch 卷积的参数没有初始化，缓存前向和参考前向拿到的权重不确定。这个 PR 只加了 4 行，把这两处参数初始化好，让两条前向共用同一份权重，精确输出比对和原有的缓存复用、权重重载断言都保留。验证是在 macOS arm64 配 PyTorch 2.14.0 上打开确定性模式跑同一个用例，该模式会把未初始化的浮点分配填成 NaN，缺初始化的问题在改动前能稳定复现。改动全在 tests 目录，不碰生产代码。",
+      "sig": "sig-ci",
+      "sig_reason": "只在测试里补上缺失的初始化以消除偶发失败，属 CI 测试稳定性改动。",
+      "tags": [
+        "test",
+        "low-risk",
+        "ci",
+        "flaky-test",
+        "multimodal",
+        "deepseek-ocr"
+      ],
+      "pr_number": 70558
+    },
+    {
+      "sha": "dbec96b35c83b97e240b2b3e6932e58b47e569f6",
+      "comment": "Octave KV 缓存之前没有 RDNA4 支持，显存小的 Radeon 显卡撑不住长历史或多并发请求。这次在 csrc/attention/octave_rdna4 下新增原生 HIP 内核，覆盖稠密注意力和 Qwen 稀疏注意力，目标架构是 gfx1200 和 gfx1201，是 #59774 与 RFC #59773 的延续，20 个文件、+8280/-178。ROCm Octave 后端原有的三种缓存格式都支持，激活可以是 FP16 或 BF16，分组查询注意力和补齐过的 head、rotary 维度也能用。收益主要在 KV 容量：K3V4 格式下被测稠密模型每个 token 每个 KV head 占 248 字节，BF16 要 1024 字节，FP8 要 512 字节。代价是服务速度仍然是取舍。gfx1201 上文本、图像输入和默认的计算图捕获回放已经验过，gfx1200 目前只有编译覆盖，运行验证还欠着。",
+      "sig": "sig-quantization",
+      "sig_reason": "主旨是用量化压缩后的 KV 缓存格式换取显存容量，属 KV 缓存量化格式与内核。",
+      "tags": [
+        "feature",
+        "medium-risk",
+        "rocm",
+        "kv-cache-quantization",
+        "octave",
+        "rdna4",
+        "hip-kernel"
+      ],
+      "pr_number": 67844
+    },
+    {
+      "sha": "728ed0bb3b4bd1d9325d05284e4b21db4231f58c",
+      "comment": "DeepSeek-V4.1 在 ROCm 上用 aiter_mega_moe 这个 MoE 后端时，--enable-eplb 之前会被直接拒绝，等于拿不到专家并行负载均衡，而 NVIDIA 侧的 DeepGEMM MegaMoE 已经支持。这次改 vllm/models/deepseek_v4 和 deepseek_v41 下的 amd 模型代码，4 个文件、+349/-19，把这条路径打开：任意冗余专家数都能用，在线重排专家之后输出仍然正确，GSM8K 不变。AgentX 负载在并发 512 下实测，p90 交互性比关闭负载均衡时高 5.2%（冗余专家数 R=0）和 6.4%（R=8），单卡吞吐高 4.6% 和 2.0%。负载均衡关掉时 MegaMoE 路径完全不变，改动只影响 ROCm 上的 DeepSeek-V4 和 V4.1。单测在 MI355X 上跑两个测试文件，45 个用例通过，新用例覆盖冗余槽位的权重加载、get_expert_weights 视图和对照 torch 参考实现的重排内核，端到端用 8 张 MI355X。",
+      "sig": "sig-large-scale-serving",
+      "sig_reason": "改的是专家并行负载均衡在 MegaMoE 后端上的可用性，属负载均衡方向。",
+      "tags": [
+        "feature",
+        "medium-risk",
+        "rocm",
+        "eplb",
+        "moe",
+        "deepseek-v4",
+        "aiter-mega-moe"
+      ],
+      "pr_number": 70258
+    },
+    {
+      "sha": "f8b8d6982fa0b21299d3146790f6d10e28b216d1",
+      "comment": "ROCm 的重排开关是 #47206 引入的，判断要不要重排专家时，先把所有 MoE 层的负载加总再看不均衡度。不同 rank 上的单层热点在这一步互相抵消，结果第一次重排之后专家并行负载均衡几乎不再触发。这个 PR 改成逐层测量不均衡度，能修好单层不均衡的重排会放行，预计收益不足 5% 的仍然跳过，改动只在 vllm/distributed/eplb/eplb_state.py 的同步重排路径上，共 2 个文件、+158/-34。Qwen3-30B-A3B 在 8 路数据并行加专家并行下，两种判定不同的位置上新的均衡度是 0.80、旧的是 0.76，GSM8K 不变。DeepSeek-V4.1-Flash 8 路数据并行加专家并行的离线回放估算端到端吞吐高出 15.7%，旧开关是 13.9%，冗余专家数取 8。单测在 MI355X 上跑三个 eplb 测试文件，44 个用例通过。",
+      "sig": "sig-large-scale-serving",
+      "sig_reason": "修复对象是专家并行负载均衡的重排触发判定，属负载均衡方向。",
+      "tags": [
+        "bugfix",
+        "medium-risk",
+        "rocm",
+        "eplb",
+        "moe",
+        "load-imbalance"
+      ],
+      "pr_number": 70343
+    },
+    {
+      "sha": "6cddaa4dd48c6494433765f318ff6efcbc5e9be0",
+      "comment": "deepseek-recipe 0.2.0 把一个渲染后的 prompt 建模成纯文本加上显式特殊记号的字节区间，编码时先把追加进词表的那部分记号摘掉。因此用户消息或者被读到的内容里出现 think 标记、用户标记、图像标记和 DSML 分隔符时，它们应当按普通字符编码。vLLM 的 Python 侧之前不是这样，会把这些串当成特殊记号。这次改 vllm/tokenizers/deepseek_v41.py、deepseek_v41_encoding.py 和 vllm/renderers/deepseek_v4.py，5 个文件、+546/-69，与官方 recipe 对齐，并补了分词和 scale_out 渲染两处的测试。作者在 PR 里留了两个待确认的问题：这种对齐是否该进 vLLM；Rust 渲染器目前跟 main 上的 Python 行为一致，遇到图像特殊记号直接返回 400 错误，这次只改 Python，Rust 留给另一个 PR。描述里声明使用了 AI 辅助。",
+      "sig": "sig-core",
+      "sig_reason": "改的是分词器与渲染器对特殊记号的编码语义，属前端解析链路。",
+      "tags": [
+        "bugfix",
+        "medium-risk",
+        "tokenizer",
+        "renderer",
+        "deepseek-v4",
+        "special-token"
+      ],
+      "pr_number": 68468
+    },
+    {
+      "sha": "f794b8ad7b22061c4bb40a9c0ca35b95b1a772b0",
+      "comment": "RL 用的 /pause?mode=keep 之前会把多模态处理器缓存清掉，可排队中的请求手上还攥着指向这块缓存的句柄。配 --mm-processor-cache-type shm 时后果更重：下一张图片复用同一块共享内存，把排队请求的输入覆盖掉，等它们被调度就抛出输入数据已修改或失效的 ValueError，接着变成 EngineDeadError 把引擎打死。这是 #62123 里 keep 这一路的修复，思路和 #62587 不同。改完之后 keep 暂停不再让排队请求的共享内存句柄失效。默认 clear_cache=True 时行为照旧，仍然抢占正在运行的请求，并清掉前缀缓存和编码器缓存，RL 的权重更新依赖这个语义。改动落在 vllm/v1/engine/async_llm.py、core.py 和 entrypoints/rl/online/api_router.py，8 个文件、+152/-23，测试覆盖 pause 与 resume 的状态迁移、多模态缓存和异步引擎，训练文档 async_rl.md 同步更新。",
+      "sig": "sig-rl",
+      "sig_reason": "修的是 RL 暂停恢复语义及其与权重更新的耦合，属 sleep/wake 与权重更新接口。",
+      "tags": [
+        "bugfix",
+        "medium-risk",
+        "rl",
+        "pause-resume",
+        "mm-processor-cache",
+        "shm"
+      ],
+      "pr_number": 70421
+    },
+    {
+      "sha": "63bcaee474196b19be52910cd7342d1920ea344a",
+      "comment": "稀疏索引器取 top-k 的后端默认是 auto。这一档下 prefill 之前会先把 BF16 的多查询注意力 logits 转成 FP32，再用 top_k_per_row_prefill 排序，而 deep_select 这档从 #62240 起就在用 DeepSelect。这次把 auto 改成在 SM100 和 SM103 这两代架构上直接走 DeepSelect，decode、显式指定后端和 batch-invariant 模式都不变。稠密路径顺带修了一处 NaN 处理：整行都是 NaN 时返回 -1，不再是 DeepSelect 给出的越界索引，跟稀疏路径上 sparse_topk_remap 的做法一致。DeepSeek-V4.1-Flash 在两张 B300 上做 2 路张量并行，配 MXFP4 索引器缓存，512K 前缀命中后再进 8064 个新 token，vllm bench serve 的中位首 token 时延在四轮里每轮都低 3.4% 到 5.3%。真实 logits 上的 prefill top-k 在 B200 每行 4K 到 1M 个 key 的区间快 1.71 倍到 7.31 倍，选中的取值和 -1 占位与 top_k_per_row_prefill 相同。改动同时带上 kernel 配置项和 .buildkite/test_areas/kernels.yaml。",
+      "sig": "sig-model-performance",
+      "sig_reason": "主旨是稀疏注意力索引器 prefill 排序内核的默认选型提速，落在内核路径上。",
+      "tags": [
+        "performance",
+        "medium-risk",
+        "deepseek",
+        "sparse-attention",
+        "topk",
+        "prefill",
+        "sm100"
+      ],
+      "pr_number": 66352
+    }
+  ]
+}
