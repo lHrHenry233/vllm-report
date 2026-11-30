@@ -1,17 +1,153 @@
 {
   "date": "2026-11-29",
   "repo": "vllm-project/vllm",
-  "generated_at": "2026-11-29T15:58:30+08:00",
-  "daily_summary": "## 今日概览\n7 条（周日，抓于下午，量很小）。三件事。一是 AMD 的消费级显卡拿到 KV 压缩支持：Octave KV 缓存此前没有 RDNA4 路径，显存吃紧的 Radeon 卡撑不住长历史或多并发，这次新增原生 HIP 内核覆盖稠密注意力与 Qwen 稀疏注意力，K3V4 格式下每个 token 每个 KV head 占 248 字节，而 BF16 要 1024、FP8 要 512（#67844）。二是 ROCm 上的专家并行负载均衡补齐：DeepSeek-V4.1 用 aiter_mega_moe 时 --enable-eplb 此前被直接拒绝，现在打开，AgentX 负载并发 512 下 p90 交互性比关闭负载均衡高 5.2% 到 6.4%（#70258）；重排判定改成逐层测量不均衡度，此前把所有 MoE 层加总再判断会让单层热点互相抵消（#70343）。三是强化学习的 /pause?mode=keep 会清掉多模态处理器缓存，而排队请求还攥着指向这块缓存的句柄，配共享内存缓存时下一张图片直接覆盖它的输入、把引擎打死（#70421）。\n\n## 今日重点\n\n### AMD / ROCm\n- **KV 压缩**：csrc/attention/octave_rdna4 下新增原生 HIP 内核，目标架构 gfx1200 与 gfx1201，是 Octave KV 与相关 RFC 的延续，20 个文件、+8280/-178；原有的三种缓存格式都支持，激活可以是 FP16 或 BF16，分组查询注意力与补齐过的 head、rotary 维度也能用。容量收益明显（K3V4 每 token 每 KV head 248 字节），代价是服务速度仍是取舍；gfx1201 上文本、图像输入与计算图捕获回放已验过，gfx1200 目前只有编译覆盖（#67844）。\n- **专家并行负载均衡**：DeepSeek-V4/V4.1 在 ROCm 用 aiter_mega_moe 时此前拒绝 --enable-eplb，等于拿不到负载均衡，而 NVIDIA 侧的 DeepGEMM MegaMoE 已支持；现在打开，任意冗余专家数都能用、在线重排后输出仍正确、GSM8K 不变，AgentX 并发 512 下 p90 交互性高 5.2%（冗余 0）与 6.4%（冗余 8），单卡吞吐高 4.6% 与 2.0%（#70258）。重排触发判定此前把所有 MoE 层的负载加总再看不均衡度，不同 rank 上的单层热点因此互相抵消、第一次重排之后几乎不再触发；现在逐层测量，预计收益不足 5% 的仍然跳过，DeepSeek-V4.1-Flash 在 8 路数据并行加专家并行的离线回放里端到端吞吐高 15.7%（旧判定是 13.9%）（#70343）。\n\n### NVIDIA\n- 稀疏索引器取 top-k 的后端默认档此前会先把 BF16 的多查询注意力 logits 转成 FP32 再用 top_k_per_row_prefill 排序；现在在 SM100 与 SM103 上直接走 DeepSelect，decode、显式指定后端和批量不变模式都不变，顺带修了整行 NaN 时返回越界索引的问题、与稀疏路径一致（#66352）。\n\n### 跨平台 / 引擎通用\n- **强化学习**：/pause?mode=keep 此前会清掉多模态处理器缓存，而排队中的请求还攥着指向这块缓存的句柄；配 --mm-processor-cache-type shm 时后果更重——下一张图片复用同一块共享内存把输入覆盖掉，等这些请求被调度就抛数据已失效的错误并升级成 EngineDeadError 打死引擎。现在 keep 暂停不再让共享内存句柄失效，默认 clear_cache=True 的行为照旧（#70421）。\n- **前端与分词**：DeepSeek V4.1 的渲染与分词改与官方 recipe 对齐，把渲染后的 prompt 建模成纯文本加显式特殊记号的字节区间，用户消息里出现的 think、用户、图像标记和分隔符按普通字符编码，而不是当成特殊记号；作者同时在 PR 里留了两个待确认问题，Rust 渲染器遇到图像特殊记号仍是直接返回 400，本次只改 Python（#68468）。\n- **CI**：DeepCLIP 与 Step3 位置编码缓存测试在 H200 的多模态分片上偶发失败，根因是测试里两处 patch 卷积的参数没初始化、缓存前向与参考前向拿到的权重不确定，加 4 行初始化后精确输出比对得以稳定（#70558）。\n\n## 需要关注\n- RDNA4 的 Octave KV 目前只在 gfx1201 上做过运行验证，gfx1200 仅编译覆盖，容量与速度仍是取舍（#67844）。\n- /pause?mode=keep 此前会把依赖共享内存的多模态缓存打爆，跑 RL 权重更新且用 shm 缓存的部署应尽快升级（#70421）。\n- DeepSeek 特殊记号的语义对齐只改了 Python 侧，Rust 渲染器行为仍不一致，混用两套前端时结果可能不同（#68468）。\n",
+  "generated_at": "2026-11-30T10:35:18+08:00",
+  "daily_summary": "## 今日概览\n16 条（周日全天，含晚间补的 9 条）。三条线。一是 AMD 侧把 KV 压缩与专家并行负载均衡补齐：Octave KV 缓存此前没有 RDNA4 路径，显存吃紧的 Radeon 卡撑不住长历史或多并发，这次新增原生 HIP 内核，K3V4 格式下每个 token 每个 KV head 占 248 字节，而 BF16 要 1024、FP8 要 512（#67844）；DeepSeek-V4.1 用 aiter_mega_moe 时 --enable-eplb 此前被直接拒绝，现在打开（#70258），重排判定也从「各 MoE 层加总」改成逐层测量（#70343）。二是分离式与解码路径的边界修复：MoRIIO 在 WRITE 模式下把 prefill 的第 i 个块直接写进 decode 的第 i 个块，两侧存 token 方式不同就会落错 rank（#64722）；Model Runner V2 的 Mamba2 解码此前每组各备一份对齐元数据，白白吃时间（#65182）。三是模型与配方：新增 MiniCPM5-15B-A2.5B（#69127），两条 MI325X 的 ROCm 服务配方落地（#65958、#68666）。\n\n## 今日重点\n\n### AMD / ROCm\n- **KV 压缩**：csrc/attention/octave_rdna4 下新增原生 HIP 内核，覆盖稠密注意力与 Qwen 稀疏注意力，目标架构 gfx1200 与 gfx1201，是 Octave KV 与相关 RFC 的延续，20 个文件、+8280/-178；原有三种缓存格式都支持，激活可以是 FP16 或 BF16，分组查询注意力与补齐过的 head、rotary 维度也能用。容量收益明显，代价是服务速度仍是取舍；gfx1201 已验过文本、图像输入与计算图捕获回放，gfx1200 目前只有编译覆盖（#67844）。\n- **专家并行负载均衡**：aiter_mega_moe 下此前拒绝 --enable-eplb，等于拿不到负载均衡，而 NVIDIA 侧的 DeepGEMM MegaMoE 已支持；现在打开，任意冗余专家数都能用、在线重排后输出仍正确、GSM8K 不变，AgentX 并发 512 下 p90 交互性高 5.2% 到 6.4%、单卡吞吐高 4.6% 与 2.0%（#70258）。重排触发判定此前把所有 MoE 层的负载加总再看不均衡度，不同 rank 上的单层热点互相抵消、第一次重排之后几乎不再触发；现在逐层测量，DeepSeek-V4.1-Flash 的离线回放端到端吞吐高 15.7%（旧判定 13.9%）（#70343）。\n- **分离式**：MoRIIO 的 WRITE 模式此前把 prefill 侧的第 i 个块直接写进 decode 侧的第 i 个块，一旦 decode 开了 decode 上下文并行而 prefill 没开，token 就落到错误的 rank；现在让每个 prefill rank 精确写入目标 rank 的目标位置（#64722）。\n- **配方**：Kimi-K3.1-Pro 补上 8 张 MI325X 的单节点配置，张量并行 8 加 decode 上下文并行 8、通信后端选 a2a，路由专家在加载时重量化成逐组 INT4、KV 缓存用 fp8_ds_mla，并设 VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT6（#65958）；Mistral Large 4 的 MI325X 路径直接吃检查点自带的 block-FP8 专家权重并开 greedy 模式的 DSpark、草稿深度 3，MXFP4 重量化仍只保留在有实测数据的 MI350X/MI355X（#68666）。\n\n### NVIDIA\n- 稀疏索引器取 top-k 的默认档此前会先把 BF16 的多查询注意力 logits 转成 FP32 再排序，现在在 SM100 与 SM103 上直接走 DeepSelect，decode、显式指定后端和批量不变模式都不变，顺带修了整行 NaN 时返回越界索引（#66352）。Model Runner V2 的 Mamba2 单请求解码此前每个组各自准备对齐后的状态元数据，重复的内核启动与 CUDA graph 暂存拷贝白吃时间；现在一次算出所有组的缓存状态索引，把兼容的常驻组输出直接绑进 CUDA graph 输入（#65182）。\n\n### 跨平台 / 引擎通用\n- **强化学习**：/pause?mode=keep 此前会清掉多模态处理器缓存，而排队中的请求还攥着指向这块缓存的句柄；配 --mm-processor-cache-type shm 时下一张图片复用同一块共享内存把输入覆盖掉，等这些请求被调度就抛数据已失效的错误并升级成 EngineDeadError 打死引擎。现在 keep 暂停不再让句柄失效，默认 clear_cache=True 的行为照旧（#70421）。\n- **前端与分词**：DeepSeek V4.1 改与官方 recipe 对齐，把渲染后的 prompt 建模成纯文本加显式特殊记号的字节区间，用户内容里出现的 think、用户、图像标记和分隔符按普通字符编码，本次只改 Python，Rust 渲染器遇到图像特殊记号仍返回 400（#68468）。Inkling 的 chat 渲染器不认识 image_pil 内容部分，文档示范的离线传图方式直接抛 unsupported content part（#70511）。\n- **多模态**：Gemma 4 三种模态在显存 profiling 时用的占位输入都比各自 token 预算小，音频 dummy 折成 1 个 token 而预算是 750、图片固定 224x224 最多 256 token 对 280 预算，导致探测出的编码器显存偏小（#67112）。Phi-3、Phi-3.5-vision、Phi-4-multimodal 给每个图像条目分配 image_1、image_2 这类带编号占位符，匹配逻辑在占位符出现顺序与条目顺序不一致时会打乱顺序，两张尺寸不同的图直接把引擎核心打崩（#70480）。\n- **模型与测试**：新增 MiniCPM5-15B-A2.5B 的原生支持，门控分组查询注意力加 FP32 sigmoid 的混合专家路由，注意力、并行线性层与融合 MoE 内核复用现成实现，并吸收了前一条 PR 的 CI 与测试注册表修复（#69127）。DeepCLIP 与 Step3 位置编码缓存测试在 H200 分片上偶发失败，根因是两处 patch 卷积的参数没初始化（#70558）。collect_env 里非 Linux 平台提前返回 None 的理由补成注释（#70152）。\n\n## 需要关注\n- RDNA4 的 Octave KV 目前只在 gfx1201 上做过运行验证，gfx1200 仅编译覆盖，容量与速度仍是取舍（#67844）。\n- /pause?mode=keep 此前会把依赖共享内存的多模态缓存打爆，跑 RL 权重更新且用 shm 缓存的部署应尽快升级（#70421）。\n- DeepSeek 特殊记号的语义对齐只改了 Python 侧，混用两套前端时结果可能不同（#68468）。\n- Mistral Large 4 的 MI325X 配方虽然把 max-model-len 维持到 262144，实测服务是按 64k 启动的，profile 出来的 KV 池只装得下 7 条该长度序列，长上下文部署要先算显存（#68666）。\n",
   "sig_summaries": {
-    "sig-quantization": "1 条，但分量很重。Octave KV 缓存此前没有 RDNA4 支持，显存小的 Radeon 显卡撑不住长历史或多并发请求；这次在 csrc/attention/octave_rdna4 下新增原生 HIP 内核，覆盖稠密注意力与 Qwen 稀疏注意力，目标架构 gfx1200 与 gfx1201，20 个文件、+8280/-178。原有的三种缓存格式都支持，激活可以是 FP16 或 BF16，分组查询注意力与补齐过的 head、rotary 维度也能用。容量上 K3V4 格式每个 token 每个 KV head 占 248 字节，BF16 要 1024、FP8 要 512；代价是服务速度仍是取舍。gfx1201 已验过文本、图像输入与默认的计算图捕获回放，gfx1200 目前只有编译覆盖（#67844）。\n",
-    "sig-large-scale-serving": "2 条，ROCm 的专家并行负载均衡。\n- DeepSeek-V4.1 在 ROCm 用 aiter_mega_moe 后端时，--enable-eplb 此前被直接拒绝，等于拿不到专家并行负载均衡，而 NVIDIA 侧的 DeepGEMM MegaMoE 已经支持；现在打开这条路径，任意冗余专家数都能用、在线重排专家之后输出仍正确、GSM8K 不变。AgentX 负载并发 512 实测 p90 交互性比关闭负载均衡高 5.2%（冗余 0）和 6.4%（冗余 8），单卡吞吐高 4.6% 和 2.0%；负载均衡关掉时 MegaMoE 路径完全不变（#70258）。\n- 重排触发判定此前把所有 MoE 层的负载加总再看不均衡度，不同 rank 上的单层热点在这一步互相抵消，第一次重排之后几乎不再触发；现在逐层测量，能修好单层不均衡的重排会放行、预计收益不足 5% 的仍然跳过。Qwen3-30B-A3B 在 8 路数据并行加专家并行下两种判定的位置上新均衡度 0.80 对旧 0.76，DeepSeek-V4.1-Flash 的离线回放端到端吞吐高 15.7%（旧开关 13.9%），GSM8K 不变（#70343）。\n",
-    "sig-model-performance": "1 条。稀疏索引器取 top-k 的后端默认是 auto，这一档下 prefill 此前会先把 BF16 的多查询注意力 logits 转成 FP32、再用 top_k_per_row_prefill 排序，而 deep_select 这档早已可用。现在 auto 在 SM100 与 SM103 上直接走 DeepSelect，decode、显式指定后端和批量不变模式都不变；稠密路径顺带修了一处 NaN 处理，整行都是 NaN 时返回 -1 而不是越界索引，与稀疏路径的做法一致（#66352）。\n",
-    "sig-rl": "1 条。强化学习用的 /pause?mode=keep 此前会把多模态处理器缓存清掉，而排队中的请求手上还攥着指向这块缓存的句柄。配 --mm-processor-cache-type shm 时后果更重：下一张图片复用同一块共享内存，把排队请求的输入覆盖掉，等它们被调度就抛出输入数据已修改或失效的错误，接着升级成 EngineDeadError 把引擎打死。本次让 keep 暂停不再让共享内存句柄失效；默认 clear_cache=True 时行为照旧，仍会抢占正在运行的请求并清掉前缀缓存与编码器缓存，RL 的权重更新依赖这个语义（#70421）。\n",
-    "sig-core": "1 条。DeepSeek 的官方 recipe 0.2.0 把一个渲染后的 prompt 建模成纯文本加上显式特殊记号的字节区间，编码时先把追加进词表的那部分记号摘掉；因此用户消息或被读到的内容里出现 think 标记、用户标记、图像标记和分隔符时，它们应当按普通字符编码。vLLM 的 Python 侧此前会把这些串当成特殊记号，本次改分词器与渲染器共 5 个文件与 recipe 对齐，并补了分词与 scale_out 渲染两处测试。作者在 PR 里留了两个待确认问题：这种对齐是否该进 vLLM；Rust 渲染器遇到图像特殊记号仍直接返回 400，本次只改 Python（#68468）。\n",
-    "sig-ci": "1 条。DeepCLIP 与 Step3 位置编码缓存的测试是前几日的改动引入的，在 H200 的多模态分片上偶发失败：测试里两处 patch 卷积的参数没有初始化，缓存前向与参考前向拿到的权重不确定。本次加 4 行把参数初始化好，让两条前向共用同一份权重，精确输出比对与原有的缓存复用、权重重载断言都保留（#70558）。\n"
+    "sig-large-scale-serving": "3 条。\n- MoRIIO 的 WRITE 模式此前把 prefill 侧的第 i 个块直接写进 decode 侧的第 i 个块；两侧存 token 的方式不同（例如 decode 开 decode 上下文并行而 prefill 没开）时，token 会落到错误的 rank。本次让每个 prefill rank 精确写入目标 rank 的目标位置，从而支持 decode 侧的 DCP（#64722）。\n- DeepSeek-V4/V4.1 在 ROCm 用 aiter_mega_moe 时此前拒绝 --enable-eplb；现在打开，任意冗余专家数都能用、在线重排后 GSM8K 不变，AgentX 并发 512 下 p90 交互性高 5.2% 与 6.4%、单卡吞吐高 4.6% 与 2.0%（#70258）。\n- 重排触发判定从「所有 MoE 层负载加总」改成逐层测量不均衡度，避免不同 rank 上的单层热点互相抵消；预计收益不足 5% 的仍然跳过，DeepSeek-V4.1-Flash 离线回放端到端吞吐 15.7% 对旧的 13.9%（#70343）。\n",
+    "sig-model-performance": "2 条。\n- 稀疏索引器取 top-k 的后端默认是 auto，此前 prefill 会先把 BF16 的多查询注意力 logits 转成 FP32 再用 top_k_per_row_prefill 排序；现在 SM100 与 SM103 上直接走 DeepSelect，decode、显式指定后端与批量不变模式不变，稠密路径顺带修掉整行 NaN 时返回越界索引（#66352）。\n- Model Runner V2 的 Mamba2 单请求解码路径此前每组各自准备对齐后的状态元数据，重复的元数据内核启动与 CUDA graph 暂存拷贝白吃时间；现在一次算出所有 Mamba 组的缓存状态索引，把兼容的常驻组输出直接绑成 CUDA graph 输入（#65182）。\n",
+    "sig-omni": "2 条。\n- Gemma 4 的三种模态在显存 profiling 时用的占位输入都比各自的 token 预算小：音频 dummy 只有一个 FFT 窗口的采样、折成 1 个 token 而预算是 750，图片 dummy 固定 224x224、方形图最多排到 16x16 池化网格即 256 对 280。结果是探测出的编码器显存偏小、真实请求进来才 OOM。本次让 dummy 按各自预算定尺寸（#67112）。\n- Phi-3、Phi-3.5-vision、Phi-4-multimodal 给每个图像条目分配带编号的独立占位符，此前的匹配逻辑在占位符出现顺序与条目顺序不一致时会打乱顺序，两种后果：两张尺寸不同的图直接把引擎核心打崩，或图像与占位符错位。现在保持按条目顺序（#70480）。\n",
+    "sig-core": "3 条。\n- DeepSeek V4.1 的渲染与分词改与官方 recipe 0.2.0 对齐：把一个渲染后的 prompt 建模成纯文本加显式特殊记号的字节区间，用户消息里出现的 think、用户、图像标记与分隔符按普通字符编码；5 个文件、+546/-69，只改 Python，Rust 渲染器遇到图像特殊记号仍直接返回 400（#68468）。\n- Inkling 的 chat 渲染器不认识 image_pil 内容部分，文档里示范的离线传 Python 图像对象的做法直接抛 unsupported Inkling2 content part type（#70511）。\n- 新增 MiniCPM5-15B-A2.5B 的原生推理支持，门控分组查询注意力加 FP32 sigmoid 的混合专家路由，复用现成的注意力、并行线性层与融合 MoE 内核，并吸收前一条 PR 的 CI 与测试注册表修复（#69127）。\n",
+    "sig-quantization": "1 条，但分量最重。Octave KV 缓存此前没有 RDNA4 支持，显存小的 Radeon 显卡撑不住长历史或多并发请求；这次在 csrc/attention/octave_rdna4 下新增原生 HIP 内核，覆盖稠密注意力与 Qwen 稀疏注意力，目标架构 gfx1200 与 gfx1201，20 个文件、+8280/-178。原有三种缓存格式都支持，激活可以是 FP16 或 BF16。容量上 K3V4 格式每个 token 每个 KV head 占 248 字节，BF16 要 1024、FP8 要 512；代价是服务速度仍是取舍，gfx1201 已验过文本、图像输入与计算图捕获回放，gfx1200 目前只有编译覆盖（#67844）。\n",
+    "sig-rl": "1 条。强化学习用的 /pause?mode=keep 此前会把多模态处理器缓存清掉，而排队中的请求手上还攥着指向这块缓存的句柄。配 --mm-processor-cache-type shm 时后果更重：下一张图片复用同一块共享内存，把排队请求的输入覆盖掉，等它们被调度就抛出输入数据已修改或失效的错误，接着升级成 EngineDeadError 把引擎打死。本次让 keep 暂停不再让共享内存句柄失效；默认 clear_cache=True 时行为照旧，仍会抢占正在运行的请求并清掉前缀缓存与编码器缓存（#70421）。\n",
+    "sig-ci": "1 条。DeepCLIP 与 Step3 位置编码缓存的测试在 H200 的多模态分片上偶发失败，根因是测试里两处 patch 卷积的参数没有初始化，缓存前向与参考前向拿到的权重不确定。加 4 行把参数初始化好、让两条前向共用同一份权重，精确输出比对与原有的缓存复用、权重重载断言都保留（#70558）。\n",
+    "other": "3 条，两条配方与一处注释。\n- Kimi-K3.1-Pro 补上 gfx942 的 8 张 MI325X 单节点配置：张量并行 8 加 decode 上下文并行 8、通信后端 a2a，MXFP4 检查点的路由专家在加载时重量化成逐组 INT4、KV 缓存用 fp8_ds_mla，并设 VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT6 让 4 MiB 及以上的 prefill all-reduce 走量化（#65958）。\n- Mistral Large 4 的 MI325X 路径直接吃检查点自带的 block-FP8 专家权重，开启 greedy 模式的 DSpark 投机解码、草稿深度 3；MXFP4 重量化仍只保留在有实测数据的 MI350X 与 MI355X，概率式草稿在 MI325X 与 MI300X 标为不支持（#68666）。\n- collect_env.get_pkg_version 里非 Linux 平台提前返回 None 的理由补成注释，无行为变更（#70152）。\n"
   },
   "commits": [
+    {
+      "sha": "6d779a4ff1f8d1e5dd4c7990bb8c314f40b9cba5",
+      "comment": "MoRIIO 连接器在 WRITE 模式下把 prefill 侧的第 i 个块直接写进 decode 侧的第 i 个块。一旦两侧存 token 的方式不同，比如 decode 侧开了 DCP（decode 上下文并行）而 prefill 侧没开，token 就会落到错误的 rank 上。这次改成让每个 prefill rank 精确写入目标 decode rank 实际持有的那批 token，对 MLA（多头潜在注意力）模型支持任何能整除块大小的交错粒度。收益是无 DCP 的 prefill 实例现在能喂开 DCP 的 decode 实例，MLA 加线性注意力的混合模型也覆盖到了，每个 token 在每个 DCP 组内只写一次，不再是每个 decode rank 写一次。DeepSeek-R1 在 8 张 MI355X 上，prefill 走张量并行 4、decode 走张量并行 4 加 DCP 4，decode 侧的 KV 缓存量是纯 TP4 decode 的 3.9 倍；decode 压力大的负载下 640 条请求全部完成，每卡输出多 19%，而 TP4 prefill 加 TP4 decode 的对照组出现损失。改动 19 个文件，其中一多半是 DCP 写、异构张量并行写、KV 布局与流水线并行的单测。",
+      "sig": "sig-large-scale-serving",
+      "sig_reason": "主旨是分离式 prefill/decode 场景下 MoRIIO KV 连接器的跨实例写入布局，属大规模服务范畴。",
+      "tags": [
+        "feature",
+        "high-risk",
+        "kv-connector",
+        "moriio",
+        "dcp",
+        "pd-disaggregation",
+        "rocm"
+      ],
+      "pr_number": 64722
+    },
+    {
+      "sha": "1687c2e0aa82f1aa384c2ca47212918486380906",
+      "comment": "Model Runner V2 的 Mamba2 单请求 decode 路径上，每个组各自准备对齐后的状态元数据，重复的 metadata kernel 启动和 CUDA graph 暂存拷贝白白吃掉了时间。这次改为一次算出所有 Mamba 组的 prefix-cache 状态索引，把兼容的常驻组输出直接绑成 Mamba2 FULL CUDA graph 的输入，并让推测解码的多个 Mamba2 组共用一份 accepted-token graph 缓冲，元数据准备复用已有的全组 MambaSpecDecodeGPUContext 启动。省下来的是每个兼容组每个推测步的一次状态索引显存拷贝，加上每组每步的一次 accepted-token 拷贝。改动本身平台中立，代码里没有任何 WSL 专用分支或开关，但在 WSL2 上收益最大，因为那里每次 eager 启动或拷贝都要走一遍虚拟化的宿主机提交路径。测试补在 mamba 混合模型状态用例里。",
+      "sig": "sig-model-performance",
+      "sig_reason": "改动是 decode 路径上注意力后端的 CUDA graph 输入融合与元数据 kernel 削减，属内核侧性能优化。",
+      "tags": [
+        "performance",
+        "medium-risk",
+        "cuda-graph",
+        "mamba2",
+        "decode",
+        "model-runner-v2"
+      ],
+      "pr_number": 65182
+    },
+    {
+      "sha": "01e456ead66171e1d6ab1f259ae27cb8421efc6d",
+      "comment": "Gemma 4 的三种模态在显存 profiling 时用的占位输入，都比它们各自代表的 token 预算小。音频 dummy 只有一个 FFT 窗口的采样，折成 1 个 token，而预算是 750。图片 dummy 固定 224x224，方形图最多只能排到 16x16 的池化网格，也就是 256 token 对 280 的预算，换成别的 max_soft_tokens 是 1089 对 1120、64 对 70。视频帧同样卡在方形画布上，每帧只给 64 token，而一帧实际能用 70。这次按处理器自己声明的预算反推尺寸：音频片段长度用 audio_seq_length 乘 audio_ms_per_token，图片和视频帧画布取最接近正方形、且 rows 乘 cols 等于 max_soft_tokens 的网格。Gemma 4 Unified、DiffusionGemma 和 EmbeddingGemma2 共用这个 builder，一起跟着修正。代价是 profiling 阶段的显存估算会比以前更高更接近真实上限。",
+      "sig": "sig-omni",
+      "sig_reason": "修的是多模态处理器为音频、图像、视频构造 profiling 输入的尺寸，属多模态范畴。",
+      "tags": [
+        "bugfix",
+        "medium-risk",
+        "multimodal",
+        "gemma4",
+        "profiling",
+        "memory-estimation"
+      ],
+      "pr_number": 67112
+    },
+    {
+      "sha": "27da62b5c4d8edda24e398f143e63bf390508ae7",
+      "comment": "vLLM 的多模态输入文档里示范了离线调用时把图片作为 Python 图像对象传给 LLM.chat，走 image_pil 这种内容部分。这条路径先过共享的 chat 解析器，再进 Inkling 渲染器，而渲染器不认识这个部分，直接抛 unsupported Inkling2 content part type 的 ValueError，图片根本到不了模型。修法很小：在 vllm/renderers/inkling_encoding.py 的 _IMAGE_PART_TYPES 集合里把 image_pil 登记成图片类型。效果是 Inkling 和 Inkling 2 的 LLM.chat 都能接受 Python 图像对象了。改动只有 21 行增、2 行删，落在两个文件，附带 tests/renderers/test_inkling.py 的用例。作者在 2026-11-28 搜过相关的 open 与 closed issue 和 PR，确认没有重复修复。",
+      "sig": "sig-core",
+      "sig_reason": "问题出在前端 chat 解析之后的渲染器内容部分识别，属核心前端修复。",
+      "tags": [
+        "bugfix",
+        "low-risk",
+        "frontend",
+        "renderer",
+        "inkling",
+        "multimodal-input"
+      ],
+      "pr_number": 70511
+    },
+    {
+      "sha": "98a3335f1f90b53564085b03902e8ded93f01876",
+      "comment": "Phi-3、Phi-3.5-vision 和 Phi-4-multimodal 给每个图像条目分配带编号的独立占位符，比如 image_1、image_2。#52925 的匹配逻辑在 prompt 里占位符出现顺序和条目顺序不一致时会把占位符顺序打乱。两种后果：两张尺寸不同的图直接崩掉引擎核心，报 Attempted to assign 457 plus 457 equals 914 multimodal tokens to 1214 placeholders，随后 EngineDeadError；两张同尺寸的图则静默交换绑定，图文对不上。这次让通用多模态处理器在乱序匹配时仍按条目顺序摆放占位符。结果是 image_N 稳定绑定第 N 张图，和 HuggingFace 的 Phi3VProcessor 行为一致。所有条目共用同一个占位符的模型，也就是绝大多数模型，行为不变。该问题以安全公告 GHSA-gv8j-phr2-6gr4 私下上报。改动 52 行全为新增，分布在处理器主文件和两个测试。",
+      "sig": "sig-omni",
+      "sig_reason": "修复点在通用多模态处理器的占位符匹配顺序，属多模态处理器范畴。",
+      "tags": [
+        "bugfix",
+        "medium-risk",
+        "multimodal",
+        "processor",
+        "security",
+        "placeholder-ordering"
+      ],
+      "pr_number": 70480
+    },
+    {
+      "sha": "77b42a28490136bfc7743b2f2a09764b60b2e26d",
+      "comment": "新增 MiniCPM5-15B-A2.5B 的原生推理支持，代码放在 vllm/models/minicpm5_moe/ 下，替换 #68748 并把它的 CI 与测试注册表修复一并吸收进来。实现上是带门控的分组查询注意力（GQA）加 FP32 sigmoid 的混合专家（MoE）路由，注意力、并行线性层和融合 MoE 内核都直接复用 vLLM 已有的。权重能吃 BF16 和 GPTQ INT4（W4A16），其中 INT4 checkpoint 用的是 AWQ 的 GEMM 布局、分组大小 128，作者注明开发过程中用了 AI 辅助。同时为已有的 DSpark 草稿模型导出目标隐层状态，投机解码可以直接接上。验证方面，9 个模型与注册表测试通过，两个在线初始化用例因当时 checkpoint 尚未发布而跳过。H800 上 BF16 和 GPTQ INT4 在张量并行 2 和张量并行 4 下 24 条推理请求全部通过，三条测试 prompt 在 DSpark 开启与关闭时产出完全相同的 token id。641 行全新代码，风险集中在这条新模型路径缺少长期回归。",
+      "sig": "sig-core",
+      "sig_reason": "主旨是接入一个全新的模型架构并注册进模型表，属核心引擎的新模型支持。",
+      "tags": [
+        "feature",
+        "medium-risk",
+        "new-model",
+        "minicpm5",
+        "moe",
+        "gptq"
+      ],
+      "pr_number": 69127
+    },
+    {
+      "sha": "747ebe5a8eeefcda976076941612d9302d572830",
+      "comment": "琐碎改动。#48354 把 collect_env.get_pkg_version 里的平台断言换成非 Linux 平台提前返回 None，修掉了 collect_env 在非 Linux 上的崩溃；作者更早的 #57764 做了同样的事，被关闭并入 #48354，而合并提交已经定型。这次按评审建议，把这条提前返回的理由以注释形式写进代码，说明为什么非 Linux 上取不到包版本。只加 3 行注释、单文件，无行为变更。",
+      "sig": "other",
+      "sig_reason": "纯注释补充、无行为变更的环境收集杂项，不属于任何 SIG 的功能线。",
+      "tags": [
+        "chore",
+        "low-risk",
+        "collect-env",
+        "comments"
+      ],
+      "pr_number": 70152
+    },
+    {
+      "sha": "740a766278f811ef56277e7fb49e080c48060f09",
+      "comment": "只改一个 recipe 文件，给 Kimi-K3.1-Pro 补上 gfx942 即 8 张 MI325X 的单节点配置。新增内容：MXFP4 checkpoint 把 mi325x 标为已验证硬件，镜像换成 amdsiloai/vllm 的 gfx942 专用 ROCm 镜像，启动方式是张量并行 8 加 decode 上下文并行 8，通信后端选 a2a。路由专家在加载时重量化成逐组 INT4，KV 缓存用 fp8_ds_mla。MI325X 上还设了 VLLM_ROCM_QUICK_REDUCE_QUANTIZATION=INT6，让 4 MiB 及以上的 prefill all-reduce 走 INT6 QuickReduce，decode 侧的 all-reduce 仍用 AITER 的 BF16 自定义实现，想退回 BF16 就把它设成 NONE。同时把 single_node_tep、multi_node_tp、pd_cluster、CuTe 低时延 decode 和 NVFP4 KV 缓存在 MI325X 上标为不支持，并针对有损 INT4 重量化补了说明与排障条目。影响面是 AMD 用户的启动参数，不改引擎代码。",
+      "sig": "other",
+      "sig_reason": "改动只在 recipes 下的模型 yaml 与说明，属面向用户的部署配方文档。",
+      "tags": [
+        "feature",
+        "low-risk",
+        "recipe",
+        "rocm",
+        "mi325x",
+        "dcp"
+      ],
+      "pr_number": 65958
+    },
+    {
+      "sha": "5bc1c2599126f63dc5ab8cf2ec0b1376e85fc58a",
+      "comment": "同样只动 recipe，给 Mistral Large 4 加上 gfx942 的服务路径：单节点 8 卡张量并行直接吃 checkpoint 自带的 block-FP8 专家权重，并开启 greedy 模式的 DSpark 投机解码，草稿深度 3。MXFP4 重量化仍只保留在有实测数据的 MI350X 和 MI355X 上，概率式草稿在 MI325X 和 MI300X 被标为不支持。max-model-len 维持 recipe 默认的 262144，不过实测的 MI325X DSpark 服务是按 64k 启动的，profile 出来的 KV 池只装得下 7 条该长度序列。需要留意的是验证环境：8 张 MI325X、ROCm、本地构建的 v0.34.0rc1.dev672+g8ca766326，并不是 recipe 里写的 vllm/vllm-openai-rocm:v0.34.0 镜像，所以官方镜像配这套参数还没跑过；MI300X 用同一条命令，但没做冒烟测试。",
+      "sig": "other",
+      "sig_reason": "仅修改 recipes 下的 Mistral Large 4 yaml，属部署配方而非引擎变更。",
+      "tags": [
+        "feature",
+        "low-risk",
+        "recipe",
+        "rocm",
+        "block-fp8",
+        "spec-decode"
+      ],
+      "pr_number": 68666
+    },
     {
       "sha": "87d2ad0e7e80d84105cc927efe0e1af77fd1c70c",
       "comment": "DeepCLIP 和 Step3 位置编码缓存的测试是 #70136 引入的，在 #70011 的 H200 多模态分片上偶发失败。根因是测试里两处 patch 卷积的参数没有初始化，缓存前向和参考前向拿到的权重不确定。这个 PR 只加了 4 行，把这两处参数初始化好，让两条前向共用同一份权重，精确输出比对和原有的缓存复用、权重重载断言都保留。验证是在 macOS arm64 配 PyTorch 2.14.0 上打开确定性模式跑同一个用例，该模式会把未初始化的浮点分配填成 NaN，缺初始化的问题在改动前能稳定复现。改动全在 tests 目录，不碰生产代码。",
