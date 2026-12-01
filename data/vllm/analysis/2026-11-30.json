@@ -1,0 +1,690 @@
+{
+  "date": "2026-11-30",
+  "repo": "vllm-project/vllm",
+  "generated_at": "2026-12-01T10:58:20+08:00",
+  "daily_summary": "## 今日概览\n48 条。三条主线。一是 KV 缓存分层卸载的规模化问题被正面处理：CPU 层的 LRU 淘汰此前会周期性重建整棵惰性最小堆，宿主内存层达到数百万块时每次重建阻塞调度线程 0.5 到 2 秒，改成精确顺序索引后 200 万块回放里最长的单次回调缩短到十分之一、策略总 CPU 时间降 35.8%，MI355X 在线服务里每小时 54 次堆压缩全部消失（#69540）；同一层还补上了 chunk 存活与空闲时长的指标上报（#68178）。二是一批静默的数值与内存错误修掉：TRITON_MLA 把 fp32 的 decode log-sum-exp 舍成 bf16，在 decode 上下文并行的合并里被放大成约 2.5% 的输出误差（#70435）；Kimi K3 原生 AttnRes 内核缺一道共享内存屏障，main 上 3.0% 与 2.4% 的元素在重复调用间不稳定、最大偏差 4.8（#70553）；块级 FP8 的 Triton GEMM 用 int32 算行偏移，尺寸超过 2 的 31 次方就读写错地址（#66200）。三是跨平台可用性继续推：Triton 内核的 BLOCK_SIZE 改成可按平台覆盖，Arm CPU 上一个 slot 映射内核编译从 126 秒降到 0.45 秒、运行快 50 倍（#65708）；Inkling 2 在 SM89 以下补上 FP8 KV 缓存的软件编解码（#70581）；编码器分离部署的缓存传输新增 AMD 的 MoRI-IO 通道（#63674）。\n\n## 今日重点\n\n### AMD / ROCm\n- **卸载与传输**：编码器缓存的 CPU 连接器此前只支持 NIXL/UCX，现在新增 MoRIIODataTransport 实现既有的数据传输抽象，用 ec_transport=moriio 选择，默认仍是 NIXL，控制面与线协议不变、不需要新开端口（#63674）。CPU 卸载层的 async_init 开关此前只在 CUDA 生效，XPU 上配了也会被警告关掉，现在放宽（#70522）。\n- **内核与调度**：Model Runner V2 的 CUDA 图管理器删掉没人读的 warmup 标志，并给各后端留出按描述符定制定型路径的钩子（#70190）。MI355X 的在线服务对比里，LRU 策略的每小时 54 次堆压缩全部消失（#69540）。\n- **CI**：FlashInfer 升到 0.7.6 并去掉过时的 nvidia-cudnn-frontend 上限（#70075）。\n\n### NVIDIA\n- **注意力与线性注意力**：TRITON_MLA 的 decode LSE（log-sum-exp，分块注意力的合并权重）此前按 query 类型分配，bf16 模型下 stage-2 算出的 fp32 值写回被舍入，在 decode 上下文并行的合并里放大成约 2.5% 的输出误差；现在改为 fp32 分配，与 CUTLASS 和 ROCm AITER 的路径对齐，内核本身不用动（#70435）。Kimi K3 的原生 AttnRes 内核在跨三个分块且同时带 delta 与输出归一化时结果不稳定，缺的是共享内存复用处的一道屏障，补上后重复调用逐位一致、没有可测的性能损失（#70553）。KDA（Kimi Delta Attention）走 FlashInfer 的 CuTe DSL prefill 后端时此前拿不到块对齐的内部检查点，现在按 32 token 对齐产出卷积与递归两套状态，并补启动时的 JIT 预热（#70664）。FlexAttention 此前要求 KV 块大小是 2 的幂，混合注意力模型对齐到 576、1024 这类值就直接启动失败，Nemotron 还会撞上 Triton 共享内存超限；现在接受任意 16 的倍数并把 tile 上限压到 64（#67859）。\n- **量化**：块级 FP8 的 Triton GEMM 用 int32 计算对 A、B、C 的行偏移，M×K、N×K 或 M×N 超过 2 的 31 次方就越界读写，改成 64 位（#66200）。Inkling 2 在 SM89 以下用不了 FP8 KV 缓存，因为低算力代没有原生 fp8e4nv 类型和 cvt.rn.f16x2.e4m3x2 指令；现在加一条 6 步软件编码把 FP32 饱和舍入成 E4M3FN，并在注意力里加解包分支转回 FP16（#70581）。视觉编码器的 FP8 注意力依赖 cuDNN 后端，而 cuDNN 在 SM 12x（GB10、DGX Spark）上没有 FP8 的 SDPA 引擎，此前平台检查没挡住，现在不再提供该选项（#65783）。INC 的 FP8 与 compressed-tensors 的 W8A8 INT8 稠密层此前没声明「权重已预处理」能力，从 IPC 权重缓存加载时会把转置与 scale 准备再做一遍，现在补上（#70179、#70161）。\n\n### 跨平台 / 引擎通用\n- **KV 分层与并行**：CPU 层 LRU 取消整堆重建、改用精确顺序索引，并保留对无保留租约块的淘汰偏好，差分测试保证顺序与原实现一致（#69540）；容量满触发驱逐时上报每个 chunk 的存活时长，被用过的还额外上报空闲时长与首次被用前的等待时长，Rust 侧调度器指标同步接上（#68178）。GQA/MQA 的 decode 上下文并行校验此前无条件执行，现在只在 dcp_size 大于 prefill 上下文并行时才检查（#70610）。数据并行部署里 0 号 rank 等待其它 rank 发布 ZMQ 地址的超时此前写死，现在可通过 ParallelConfig 配置（#68635）。\n- **分离式编码（EPD）**：每视频的参数切分此前写在代理脚本里、模型自己的处理器复用不到，现在上移到共享的多模态处理层，代理只转发原始下标与父视频总数（#70365）；decode 节点处理多模态请求不再强制配编码器缓存连接器，只带元数据的输入也能走 Python 版生成接口（#70011）。\n- **内核跨平台**：GPU、XPU、CPU 共用同一批 Triton 内核但 BLOCK_SIZE 只能按 GPU 默认写死，现在改成 triton.heuristics 加平台覆盖入口，插件式平台也能注册，替掉散在各处的平台 if-else（#65708）。LoRA 的 Triton 工具函数此前直接用 torch.cuda 取设备，非 CUDA 后端拿不到正确设备，改成走平台抽象（#70710）。XPU 的内核包升到 0.1.18 并把 MoE 权重预打包从构造函数移进 process_weights_after_loading，与 XPU 线性内核的约定一致（#69826）。\n- **Rust 前端与接口**：Kimi K2 把工具调用头写成 functions.{name}:{index}，工具名含点时 Rust 解析器只保留最后一段，客户端收到一个从未定义的工具名（#70489）；/v1/responses 此前允许 max_output_tokens 超过 max_model_len 并返回 200 incomplete，现在与 Python 一样直接拒（#70493）；引入基于共享内存的多模态预处理缓存，命中时跳过 processor（#68476）；分词改调 fastokens 自带的普通文本编码，不再手抄一份跑在全局线程池上（#70737）。Python 侧：MiniCPM5 的 XML 工具调用把流式与非流式两套逻辑合并，修掉 CDATA 被吃、缺结束标签整段失败、相邻两个调用只吐一个（#69128）；/v1/responses 上标成客户端执行的 tool_search 此前在渲染模板前就被丢掉，模型根本看不到（#69211）；打分与重排接口在分词前给文本加字符上限，超长输入不再按原始字符数消耗预处理资源（#69939）；模型加载器的 num_threads 此前接受 True 并被当成 1 静默退化成单线程加载（#69793）；vllm-bench 的 --prompt-token-ids 此前只对 random 数据集生效（#70748）。\n- **清理与配方**：删掉 JinaEmbeddingsV5 的专用模型类，它本质是 Qwen3/EuroBERT 骨干加四个标准 LoRA 适配器，此前还要 --hf-overrides 配合（#70800）；删掉 MiniMaxText01 遗留的线性注意力层，339 行没人调用（#70362）；preload 的 rank 编排与编译缓存打包简化，改成连续 rank 区间加原子写（#70532、#70533）。配方与文档 8 条：Beam 1.0 跟 Project Iris 更新并新增 Cyber Probe 与 Content Guard（#70814）、PaddleOCR-VL 为 vLLM-Ascend 的 owner 覆盖层预留标记（#65894）、Qwen3.8-27B 补 MI300X/MI325X 的 verified 记录（#65021）、两份 Intel Arc Pro B70 的 Qwen3.5 GPTQ-Int4 配方修掉 KV 显存分配失败（#70598）、多模态 UUID 文档补上「不校验 UUID 与内容一致」的安全提示（#66923）、ExampleConnector 标注为仅限测试调试（#70699）、CODEOWNERS 与 reviewer 文档两处治理调整（#70825、#70822）。\n\n## 需要关注\n- #70435 与 #70553 都会改变数值结果：前者修掉 decode 上下文并行下约 2.5% 的输出误差，后者修掉重复调用不一致；此前为绕过抖动调过容差的部署要复核。\n- #69540 修的是调度线程被阻塞 0.5 到 2 秒的停顿，宿主内存层块数很大的部署收益最直接。\n- #69939 给打分与重排接口加了字符上限，超长 document 列表此前能过、现在会被拒。\n- #65783 之后 SM 12x 上不能再选 cuDNN 的 FP8 视觉注意力，需要显式换后端。\n",
+  "sig_summaries": {
+    "sig-core": "14 条，Rust 前端与接口契约为主。\n- **Rust 前端**：Kimi K2 的工具调用头是 functions.{name}:{index}，工具名含点时解析器只留最后一段，客户端会收到一个从未定义的工具名（#70489）；/v1/responses 此前允许 max_output_tokens 超过 max_model_len、返回 200 且 status=incomplete，现在与 Python 一致直接拒（#70493）；新增基于共享内存的多模态预处理缓存，命中就跳过 processor（#68476）；普通文本改调 fastokens 自带编码，不再手抄一份跑在 rayon 全局线程池（#70737）。\n- **Python 接口**：MiniCPM5 的 XML 工具调用把流式与非流式合并成一套，修掉 CDATA 被吃、缺结束标签整段失败、相邻调用只吐一个（#69128）；/v1/responses 上客户端执行的 tool_search 此前在渲染模板前被丢弃（#69211）；打分与重排在分词前加字符上限，防止超长输入按原始字符数消耗预处理（#69939）；模型加载器 num_threads 接受 True 并静默退化成单线程（#69793）；vllm-bench 的 --prompt-token-ids 此前只对 random 数据集生效（#70748）。\n- **重构与清理**：Model Runner V2 的 CUDA 图管理器删掉无人读取的 warmup 标志、留出按后端定制定型的钩子（#70190）；preload 的 rank 编排改成连续区间、编译缓存打包改成单遍 tar 加原子写（#70532、#70533）；删除 JinaEmbeddingsV5 专用类（骨干本是 Qwen3/EuroBERT 加四个标准 LoRA）（#70800）；删除 MiniMaxText01 遗留的线性注意力层 339 行（#70362）。\n",
+    "sig-large-scale-serving": "8 条，KV 分层卸载是绝对重点。\n- **CPU 层**：LRU 淘汰此前周期性重建整棵惰性最小堆，宿主内存达数百万块时每次重建阻塞调度线程 0.5 到 2 秒；改成精确顺序索引、保留对无保留租约块的淘汰偏好，差分测试保证顺序一致，200 万块回放里最长的单次回调缩短到十分之一、策略总 CPU 时间降 35.8%，MI355X 在线服务里每小时 54 次堆压缩全部消失（#69540）。同一层新增指标：容量满触发驱逐时上报每个 chunk 的存活时长，真正被用过的额外上报空闲时长与首次被用前的等待时长，次级层通过对等节点需求上报，Rust 侧调度器指标同步接上（#68178）。XPU 允许 async_init，卸载区的后台初始化不再被强制关闭（#70522）。\n- **传输**：编码器缓存的 CPU 连接器新增 MoRI-IO 数据通道，默认仍是 NIXL、控制面与线协议不变、不需要额外端口（#63674）。\n- **分离式编码**：每视频的参数切分从代理脚本上移到共享多模态处理层，模型自己的处理器也能复用（#70365）；decode 节点允许只带元数据的 KV-only 输入，不再强制配编码器缓存连接器（#70011）。\n- **并行配置**：GQA/MQA 的 decode 上下文并行校验改为只在 dcp_size 大于 prefill 上下文并行时执行，此前无条件跑（#70610）；数据并行的 coordinator 等待其它 rank 发布 ZMQ 地址的超时改成可配，此前写死（#68635）。\n",
+    "sig-model-performance": "7 条，数值正确性与跨平台内核两块。\n- **NVIDIA**：TRITON_MLA 的 decode LSE 此前按 query 类型分配，bf16 模型下 stage-2 算出的 fp32 值写回被舍入，在 decode 上下文并行的合并里放大成约 2.5% 的输出误差；现在改 fp32 分配，与 CUTLASS、ROCm AITER 对齐（#70435）。Kimi K3 原生 AttnRes 内核跨三个分块且同时带 delta 与输出归一化时，main 上 3.0% 与 2.4% 的元素在重复调用间不稳定、最大偏差 4.8，缺一道共享内存屏障；补上后逐位一致且无可测性能损失，这类不确定性还会破坏批量不变性（#70553）。KDA 走 FlashInfer CuTe DSL prefill 时此前拿不到块对齐的内部检查点，现在按 32 token 对齐产出卷积与递归两套状态并补 JIT 预热（#70664）。FlexAttention 此前要求 KV 块是 2 的幂，Qwen3.5 的 576、Nemotron 的 1024 直接启动失败或撞 Triton 共享内存超限（需要 299008、上限 101376），现在接受任意 16 的倍数（#67859）。\n- **跨平台**：GPU、XPU、CPU 共用的 Triton 内核此前 BLOCK_SIZE 只能按 GPU 默认写死，现在改成 triton.heuristics 加平台覆盖入口；Arm CPU 上一个 slot 映射内核把块调成 16 后，编译从 126 秒降到 0.45 秒、运行快 50 倍（#65708）。LoRA 的 Triton 工具改用平台设备抽象取当前设备，此前直接用 torch.cuda 在非 CUDA 后端拿不到正确设备（#70710）。XPU 内核包升 0.1.18，MoE 权重预打包移进加载后处理（#69826）。\n",
+    "sig-quantization": "5 条。\n- 块级 FP8 的 Triton GEMM 用 int32 计算对 A、B、C 的行偏移，M×K、N×K 或 M×N 超过 2 的 31 次方就会越界读写，改成 64 位行偏移（#66200）。\n- Inkling 2 此前在 SM89 以下的卡上用不了 FP8 KV 缓存：低算力代没有原生 fp8e4nv 类型，也缺 cvt.rn.f16x2.e4m3x2 转换指令，--kv-cache-dtype fp8 会让低精度写入测试直接失败。现在加一条 6 步软件编码把 FP32 饱和舍入成 E4M3FN，并在注意力里加解包分支转回 FP16（#70581）。\n- cuDNN 在 SM 12x（GB10、DGX Spark）上没有 FP8 的 SDPA 引擎，此前平台检查没挡住，现在不再提供该选项（#65783）。\n- INC 的 FP8 与 compressed-tensors 的 W8A8 INT8 稠密层此前都没声明「权重已预处理」能力，从 IPC 权重缓存加载时会把转置与 scale 准备重复做一遍（#70179、#70161）。\n",
+    "sig-ci": "3 条。\n- 模型家族的自动打标此前路径匹配偏窄，文件移动或出新版本就失配；本次为 Cohere、DeepSeek、Llama、Mistral、Qwen 等扩宽 mergify 规则与 issue 打标检查（#56350）。\n- FlashInfer 升到 0.7.6，同时去掉对 nvidia-cudnn-frontend 已过时的兼容上限（#70075）。\n- XPU 的 Dockerfile 之前用 apt 装 Python 3.12 却跑 uv venv --python 3.14，导致 uv 偷偷下了一份独立 CPython；现在改从 deadsnakes PPA 装，与主 Dockerfile 一致（#70738）。\n",
+    "sig-spec-decode": "2 条。\n- DSpark 的批量分片顺序采样要把各卡 token 用 all-gather 收拢，此前在 Intel XPU 上找不到可用通信后端会静默退回复制模式；现在补上该后端路径并打开 Intel 流水线里的相关测试（#68598）。\n- 多 token 预测在 num_speculative_tokens 大于 1 时，自回归草稿希望一次构建元数据、多个草稿步复用，前提是每个注意力分组的构造器声明 supports_draft_metadata_reuse；本次为 Qwen3.8 的 QSA 分组补上并启用融合更新（#58449）。\n",
+    "sig-omni": "1 条。多模态编码器 CUDA graph 计划的一部分：OCR 模型 dots.ocr 的视觉塔此前不支持图捕获，本次把 DotsVisionTransformer 的 forward 拆成两段，prepare_encoder_metadata 负责旋转位置编码、补齐后的 cu_seqlens 与 CPU 侧 max_seqlen，其余部分进可捕获的计算图（#63074）。\n",
+    "other": "8 条，配方与文档治理。\n- Beam 1.0（501B-A23B）配方跟随 Project Iris 更新：NVIDIA 镜像改钉 reflection-project-iris 标签、AMD 继续用 ROCm 夜间构建，并新增 Iris Cyber Probe 与 Content Guard 两条（#70814）。\n- PaddleOCR-VL 0.9B 配方为 vLLM 与 vLLM-Ascend 的 owner 源码拆分预留 Ascend 覆盖层插入标记，共享模型指引留在主仓文档（#65894）。\n- Qwen3.8-27B 配方补上 MI300X 与 MI325X 的 verified 记录，FP8 变体用 YAML anchor 共用同一段硬件覆盖（#65021）；两份 Intel Arc Pro B70 的 Qwen3.5 GPTQ-Int4 配方修掉引擎初始化阶段 KV 显存分配不出来（#70598）。\n- 多模态输入文档补上安全说明：vLLM 不校验 UUID 与媒体内容是否一致，共享同一 UUID 的请求会互相命中缓存（#66923）；ExampleConnector 在三处文档标注为仅限测试与调试（#70699）。\n- 治理：@aoshen02 的前端所有权从宽泛的 scale_out 路径收窄到 token_in_token_out（#70825）；reviewers 文档说明 reviewer 如何经 CODEOWNERS 收到自动 review 请求（#70822）。\n"
+  },
+  "commits": [
+    {
+      "sha": "74fe4c1b3d441352da098039a868f12a49529ee4",
+      "comment": "TRITON_MLA 后端此前按 query 的 dtype 分配 decode 阶段的 LSE，bf16 模型下 stage-2 内核算出的 fp32 log-sum-exp 写回时被舍入。在 decode 上下文并行（DCP）路径里，combine 要用 exp(lse_r - lse) 给每个分片的局部输出定标，舍入误差被放大到约 2.5% 的输出误差。本次把 forward_mqa 里的 LSE 改为 fp32 分配，并在 stage-2 warmup 输入里同样声明为 fp32，与 CUTLASS 和 ROCm AITER 的 MLA 路径对齐；内核本身无需改动，因为 stage-2 本来就按 fp32 计算、combine 读取时也转 fp32。H200 上报告者的独立复现覆盖 12 个用例：修复前 DCP 最大相对误差 2.5e-02，修复后全部落在 1.1e-03 到 3.0e-03，没有一行超过 1e-2。",
+      "sig": "sig-model-performance",
+      "sig_reason": "修的是 Triton MLA decode 内核的 LSE 精度损失，属内核侧正确性问题。",
+      "tags": [
+        "bugfix",
+        "medium-risk",
+        "mla",
+        "triton-kernel",
+        "dcp"
+      ],
+      "pr_number": 70435
+    },
+    {
+      "sha": "5cc265e08003e85bfcf0729037cd15fc0f19ac63",
+      "comment": "混合注意力模型的 KV block 会被对齐到 16 的大倍数，Qwen3.5 是 576，Nemotron 3 Nano 是 1024。此前 FlexAttention 的配置检查要求块大小是 2 的幂，这类模型直接以 ValueError 启动失败；Nemotron 还会撞上 Triton 共享内存超限（需要 299008，硬件上限 101376）。本次把块大小检查放宽为接受任意 16 的倍数，并把 direct-build 内核的 tile 上限压到 64，不再随 block 增长。改后 Qwen3.5-2B、tiny-random/qwen3-next-moe 和 Nemotron-3-Nano-4B-BF16 都能以 FLEX_ATTENTION 启动，原本可用的 KV block 不超过 64 的配置保持输出不变。该 issue 的第一项失败（LFM3 的重编译上限）不在本 PR 范围，由 #57300 处理。",
+      "sig": "sig-model-performance",
+      "sig_reason": "改动落在 FlexAttention 内核与后端配置，属注意力内核侧的正确性修复。",
+      "tags": [
+        "bugfix",
+        "medium-risk",
+        "flex-attention",
+        "kv-block",
+        "hybrid-model"
+      ],
+      "pr_number": 67859
+    },
+    {
+      "sha": "e9132ed8bcfce7b191c4ff2ed51308b919e92d4a",
+      "comment": "Jina v5 文本嵌入模型本质是 Qwen3（small）或 EuroBERT（nano）骨干外加四个标准 PEFT LoRA 适配器，此前 vLLM 为其维护专用类 JinaEmbeddingsV5Model，还要靠 --hf-overrides 传 jina_task 覆盖。本次删除该模型类、覆盖开关、注册表条目、recipe 与旧测试，净减 298 行。按任务发布的 Jina 仓库（retrieval、text-matching 等）已能原生按 Qwen3Model/EuroBertModel 加载，无需 --trust-remote-code，MTEB 测试已改用它们；配套 Hub PR 合并后，基础仓库可用 --enable-lora 加 lora-modules 在单实例服务四个任务并按请求选择。仍引用旧架构名的配置会报标准的架构不支持错误，属破坏性清理。",
+      "sig": "sig-core",
+      "sig_reason": "主旨是移除 model_executor 内的专用模型类与注册，属建模层清理。",
+      "tags": [
+        "deprecation",
+        "medium-risk",
+        "embedding",
+        "model-registry",
+        "jina"
+      ],
+      "pr_number": 70800
+    },
+    {
+      "sha": "1705da570b314d68992ce268fadba0948d5dddbf",
+      "comment": "Kimi K2 把工具调用头写成 functions.{name}:{index}。当工具名含点时，如 get-weather.v2，Rust 侧 kimi_k2 解析器此前只保留最后一段，向客户端返回名为 v2 的调用，等于调用了一个客户端从未定义的工具；Python 的行为是返回完整名字。本次让 Rust 按 Python 的方式读头部：含点的工具名在流式与非流式下都逐段保留，不带 functions. 前缀的头部如 api.tools.search:42 现在返回完整名 api.tools.search，此前 Rust 只返回 search。工具调用 ID 仍是完整头部，与 Python 一致，普通下划线名字的解析不变。改动只涉及 1 个文件，PR 未附实机运行验证。",
+      "sig": "sig-core",
+      "sig_reason": "Rust 前端解析器的行为修复，与 Python 前端对齐。",
+      "tags": [
+        "bugfix",
+        "low-risk",
+        "rust-frontend",
+        "tool-parser",
+        "kimi-k2"
+      ],
+      "pr_number": 70489
+    },
+    {
+      "sha": "71cbbc3d231f9d3f537fd2a415d1100b52e8c1bb",
+      "comment": "Rust 前端的 /v1/responses 路由此前允许 max_output_tokens 超过 max_model_len：它只把预算夹到窗口内继续跑，返回 200 且 status 为 incomplete；Python 前端对同样请求直接返回 400。Rust 的 chat 与 completions 路由早已通过 validate_max_output_tokens 拒绝，唯独 Responses 路由漏调。本次补上该检查，超限时返回 400 BadRequestError，参数名标为 max_output_tokens，错误文案与 Python 一致，流式与非流式同行为。预算在窗口内时仍按提示词剩余空间夹取，行为不变；chat、completions 和 /inference/v1/generate 不受影响。验证在 Apple Silicon 的 CPU 后端用 distilgpt2 起三个前端对比完成。",
+      "sig": "sig-core",
+      "sig_reason": "OpenAI 兼容接口在 Rust 前端的路由校验修复。",
+      "tags": [
+        "bugfix",
+        "low-risk",
+        "rust-frontend",
+        "openai-api",
+        "responses"
+      ],
+      "pr_number": 70493
+    },
+    {
+      "sha": "09cfb1a6033f453bbb666fe01eb94127b5965b32",
+      "comment": "仓库的模型家族自动打标此前路径匹配偏窄，文件移动、文件类型变化或已知家族出新版本就会失配，PR 和 issue 都受影响。本次在 mergify 规则和 issue 打标工作流里为 Cohere、DeepSeek、Llama、Mistral、Qwen、MiniMax、GPT-OSS/Harmony、GLM、Inkling 放宽跨目录跨类型的匹配，并识别 Qwen3.8、GLM5、MLlama、MistralLarge4、GPT_OSS、Inkling99 等标题变体；补上缺失的 Cohere issue 匹配器，issue 匹配保持只看标题，Kimi/Moonshot 也在内。同时把 ExLlama、LlamaIndex、LlamaStack、midashenglm 和普通 beam search 排除在误打标之外。另加了共享回归用例、对现有打标 JavaScript 的直接测试，并让标签规则存活性检查在每次 pre-commit 都运行。纯流水线与工具脚本改动，不触碰运行时代码。",
+      "sig": "sig-ci",
+      "sig_reason": "只改 mergify、自动打标工作流、pre-commit 脚本与测试资源。",
+      "tags": [
+        "ci",
+        "low-risk",
+        "labeling",
+        "mergify",
+        "pre-commit"
+      ],
+      "pr_number": 56350
+    },
+    {
+      "sha": "1b62bfc593e0cc74e9b15958e6dc7aae5561b246",
+      "comment": "治理名单调整，只改 .github/CODEOWNERS 一个文件。把 @aoshen02 的前端所有权从宽泛的 /vllm/entrypoints/scale_out 规则收窄到 token_in_token_out 路径，并排除 render、derender 和 factories.py；Rust 侧把宽泛的 inference 路由规则换成仅 generate.rs 与 generate 目录。原有各规则的非 RL owner（如 @noooop、@hickeyma、@BugenZhao、@njhill）全部保留。目的是减少无关的 review 请求，不改任何运行时行为。",
+      "sig": "other",
+      "sig_reason": "仅修改 CODEOWNERS 治理名单，无代码行为变化。",
+      "tags": [
+        "chore",
+        "low-risk",
+        "codeowners",
+        "review-routing"
+      ],
+      "pr_number": 70825
+    },
+    {
+      "sha": "2beeadf63a179cceafcc79d6a12b048d602880ce",
+      "comment": "文档补充，在 docs/community/reviewers.md 增加 12 行，说明 reviewer 如何经由 CODEOWNERS 收到自动 review 请求：Active Reviewers 名单本身不会产生订阅；非 committer 的 reviewer 可以把 GitHub 用户名加进相关路径获得自动路由，这不附带 committer 或合并权限，且条目应限定在自己实际 review 的区域。无运行时行为变化。",
+      "sig": "other",
+      "sig_reason": "只改社区治理文档页面，属文档站变更。",
+      "tags": [
+        "docs",
+        "low-risk",
+        "governance",
+        "review-process"
+      ],
+      "pr_number": 70822
+    },
+    {
+      "sha": "c1bbb54c082253d4698fd4e006a32f62c4397e32",
+      "comment": "文档修正，关闭 #55439，只改多模态输入页。此前页面介绍离线参数 multi_modal_uuids 和在线请求里的 uuid 字段时没有说明风险。现在两处都加了简短警告：vLLM 不校验 UUID 与媒体内容是否一致，共享同一 UUID 的请求只要缓存键其余部分相同就可能共用已缓存的 processor 与编码器输出，且跨调用方生效。在线部分还点明示例用媒体 URL 当 UUID，只有在每个 URL 恒定服务同一媒体的可信部署里才成立。同时删掉自 #56432 起就过时的说法，即缓存输入场景下用户提供的 multi_modal_uuids 会被忽略。改动 +8/-2，无代码变化。",
+      "sig": "other",
+      "sig_reason": "纯文档站安全说明修订，不改运行时代码。",
+      "tags": [
+        "docs",
+        "low-risk",
+        "multimodal",
+        "security",
+        "uuid"
+      ],
+      "pr_number": 66923
+    },
+    {
+      "sha": "631b64c5e3a0a8fea7faeafe4031960b913d33f5",
+      "comment": "此前 ModelConfig.verify_with_parallel_config 对 GQA/MQA 的 decode 上下文并行（DCP）校验无条件执行，即使 dcp_size 不大于 prefill 上下文并行（PCP）的 pcp_size，也会约束张量并行（TP）规模与 KV/query 头数，把合法配置误判为非法，修复 #51429。本次改为仅当 dcp_size 大于 pcp_size 时执行 TP 侧检查：此时对非 MLA 模型要求 dcp_size 能被 pcp_size 整除、KV 头总数为正，并把各项约束作用在两者的比值上；dcp_size 不大于 pcp_size 时 DCP 只在各 TP 分片内部跨 PCP 分片，TP 度不再受限。测试侧新增参数化用例 test_dcp_model_config_gqa_validation 覆盖两个分支，改动 +134/-24。",
+      "sig": "sig-large-scale-serving",
+      "sig_reason": "修复的是 DCP/PCP/TP 并行组合的配置校验，属并行部署策略问题。",
+      "tags": [
+        "bugfix",
+        "medium-risk",
+        "config-validation",
+        "dcp",
+        "pcp"
+      ],
+      "pr_number": 70610
+    },
+    {
+      "sha": "8d6dfa4a69f2e88d5772abf03aec381525765711",
+      "comment": "Rust 前端多模态系列的第 2 个 PR。此前 Rust 侧没有跨请求的多模态预处理缓存，同一图片音频每次请求都要重跑 processor。本次引入基于共享内存（shm）的多模态缓存，命中时跳过 processor 预处理阶段，实现在 rust/src/chat/src/multimodal 下新增的 cache、expand、audio 等文件，并调整了 Cargo.toml 与 Cargo.lock。目前只做到跳过预处理，跳过媒体解码留给后续 PR；PR 描述里引用的前置与分离对象均为空，验证一栏未填，信息基本是模板。改动 +2210/-270、32 个文件，规模大且缺量化验证数字，需关注前端回归风险。",
+      "sig": "sig-core",
+      "sig_reason": "主体是 Rust 前端新增的多模态缓存能力，属前端功能演进。",
+      "tags": [
+        "feature",
+        "high-risk",
+        "rust-frontend",
+        "multimodal",
+        "shm-cache"
+      ],
+      "pr_number": 68476
+    },
+    {
+      "sha": "607c592b7ac680f7693fbc392e2dbd9b23a495f2",
+      "comment": "视觉编码器注意力的 FP8 路径依赖 FlashInfer 的 cuDNN 后端，而 cuDNN 在 SM 12x（GB10、DGX Spark）上没有 FP8 的 SDPA 引擎。此前平台检查没挡住这类 GPU，用户传 --mm-encoder-attn-dtype fp8 能通过校验，随后引擎在编码器 profiling 阶段抛 cudnnGraphNotSupportedError 崩溃。本次把 SM 12x 从可选项里排除，GB10 上改为启动阶段就用已有的 ValueError 报错，提示需要数据中心 Blackwell（SM 100/103），SM 100/103 行为不动。验证环境为 GB10（cc 12.1）、cuDNN 9.24.0.43、Qwen3-VL-4B-Instruct，vit fp8 注意力相关测试通过，文档 fp8_vit_attn.md 同步更新。",
+      "sig": "sig-quantization",
+      "sig_reason": "主旨是收紧 FP8 注意力的平台分发检查，属量化能力的可用性修正。",
+      "tags": [
+        "bugfix",
+        "low-risk",
+        "fp8",
+        "vit-attention",
+        "platform-support"
+      ],
+      "pr_number": 65783
+    },
+    {
+      "sha": "054cc07d2a3ad4bb5427cb4ec1f8f2f9494fdc6c",
+      "comment": "Beam 1.0（501B-A23B）recipe 跟随 Project Iris 更新：NVIDIA 镜像改钉 reflection-project-iris 标签，AMD 继续用 ROCm 夜间构建，并新增 Iris Cyber Probe（由 sidecar 进程打分的激活监视器，经 --activation-monitor-config 接入）与 Iris Content Guard 两条配套命令页。改动只落在 recipes 下的 YAML，依赖 #70804 到 #70812 的激活监视器栈先行合入，目前仍为草稿。",
+      "sig": "other",
+      "sig_reason": "仅修改模型 recipe YAML，不涉及引擎代码。",
+      "tags": [
+        "feature",
+        "low-risk",
+        "recipe",
+        "beam",
+        "activation-monitor"
+      ],
+      "pr_number": 70814
+    },
+    {
+      "sha": "9132d6aa23646543c0fd8e1eb6713b91ae0fca75",
+      "comment": "Intel XPU 平台把内核包 vllm-xpu-kernels 升级到 0.1.18 并适配接口变化。之前 XPU 的 MoE（混合专家）权重预打包发生在构造函数里，和 XPU linear 内核统一走 process_weights_after_loading 的约定不一致。现在把预打包移到 XPUExperts.process_weights_after_loading，由基类统一处理 FP8、MxFp8、BlockFp8、WNA16、MxFp4 等全部六种专家子类，调用新的 prepack_weights() 接口。同时合入 SYCL 内核导出内部 prefill 检查点的改动，波及 GDN（门控 delta 网络）线性注意力和 AWQ/GPTQ 量化路径，需与配套内核包一起落地。",
+      "sig": "sig-model-performance",
+      "sig_reason": "主旨是 XPU 上 MoE 与 GDN 内核集成接口的升级重构，落在平台内核路径。",
+      "tags": [
+        "dependency-bump",
+        "medium-risk",
+        "xpu",
+        "moe",
+        "gdn"
+      ],
+      "pr_number": 69826
+    },
+    {
+      "sha": "b365572548479efe4bbe7e0641153d6d477bc0ba",
+      "comment": "CPU 侧 KV 缓存卸载的 LRU 淘汰策略此前会周期性地把所有可淘汰块重建一遍惰性最小堆。当宿主内存层达到数百万块时，每次重建会阻塞调度线程 0.5 到 2 秒。本 PR 取消整堆重建，改用精确顺序索引：保留对无保留租约块的既有淘汰偏好，再在各类别内按 LRU 名次排序。差分测试保证淘汰顺序与原堆实现一致。在 200 万块的 CPU 回放中，最长的单次 on_request_finished 调用缩短到原来的十分之一（10.4 倍），策略总 CPU 时间下降 35.8%；在 MI355X 在线服务对比中，每个计分小时的 54 次堆压缩全部消失。",
+      "sig": "sig-large-scale-serving",
+      "sig_reason": "改动位于 KV 缓存 CPU 卸载的 LRU 策略，属于缓存卸载链路。",
+      "tags": [
+        "performance",
+        "medium-risk",
+        "kv-offload",
+        "lru",
+        "scheduler"
+      ],
+      "pr_number": 69540
+    },
+    {
+      "sha": "818543b95533f27325b0110773c8c1baaf2a549e",
+      "comment": "Model Runner V2 的 CUDA 图管理器在建 forward 工厂时传一个 warmup 标志，但五个树内工厂没有一个读取它。本 PR 删掉这个无用标志，create_forward_fn 只需从描述符本身准备输入；同时给管理器加 _warmup_for_capture(forward_fn) 方法，允许各后端为每个描述符定制捕获前的 eager 预跑。每个描述符捕获前仍先 eager 跑一遍：普通 PIECEWISE 捕获复用预处理的 forward，FULL 与可拆分 PIECEWISE 因注意力元数据可能在 warmup 中变化而重新准备。共 28 行增、41 行删，七个文件通过 pre-commit 校验。",
+      "sig": "sig-core",
+      "sig_reason": "删掉没人读 warmup 标志并给各后端留定制定型钩子，是 Model Runner V2 管理器侧的重构，没动内核",
+      "tags": [
+        "refactor",
+        "low-risk",
+        "cuda-graph",
+        "model-runner-v2"
+      ],
+      "pr_number": 70190
+    },
+    {
+      "sha": "983590dae994d0086e5b35e5b39ee16383293493",
+      "comment": "打分与 rerank（重排）的 pooling 接口此前在分词前不限制输入文本长度，即便请求要求按 token 截断，预处理开销仍随原始字符数增长，存在被超长输入消耗资源的风险。本 PR 在分词前给打分文本加上字符上限：先检查每条 query 和 document，包括拆散在多模态内容部件里的文本；用打分模板拼出的完整 cross-encoder 提示词也在编码前再查一遍。字符限额内的输入走原有 token 截断与打分逻辑，行为不变。测试覆盖 score、rerank、SageMaker 三类调用与离线在线用例，在 macOS ARM64 CPU 环境验证。",
+      "sig": "sig-core",
+      "sig_reason": "修复在 entrypoints 打分接口的输入处理层，属接口侧安全加固。",
+      "tags": [
+        "bugfix",
+        "medium-risk",
+        "security",
+        "scoring",
+        "pooling"
+      ],
+      "pr_number": 69939
+    },
+    {
+      "sha": "baf1dbedbdfdd45ef1f77740c7a9752b520998c0",
+      "comment": "Rust 基准工具 vllm-bench 的 --prompt-token-ids 之前只对 random 数据集生效，其他数据集会静默忽略该参数。本 PR 给 speed-bench 数据集加上支持：提示词以 token ID 形式发给补全端点，并连同 BOS（起始符）等特殊 token 一起编码，模型看到的输入与不带该参数时一致，--speed-bench-max-input-len 负责截断 ID。参数在不适用的数据集、--multi-turn 与纯文本后端（openai-chat、openai-responses、openai-embeddings-chat、vllm-rerank）上改为启动即报错。行为变化：random 配这些后端原本静默发送空提示词，现在直接报错。cargo fmt 与 clippy 检查通过。",
+      "sig": "sig-core",
+      "sig_reason": "改动在 Rust 侧基准工具的 CLI 与数据集实现，属 Rust 前端工具链。",
+      "tags": [
+        "feature",
+        "low-risk",
+        "rust",
+        "benchmark",
+        "speed-bench"
+      ],
+      "pr_number": 70748
+    },
+    {
+      "sha": "56213827d4c1808d9693c084d0635ac52ab52751",
+      "comment": "INC 量化封装此前藏起了底层 Fp8LinearMethod 已有的预预处理权重缓存支持，AutoRound 的块级 FP8 检查点因此挂不上 IPC 缓存。本 PR 把 supports_pre_processed_weights 从 INCLinearMethod 委托给所选的 INC scheme，并只在 INCFp8LinearScheme 上暴露该能力；WNA16、W4A8、MXFP4、MXFP8 与 MoE scheme 保持 fail-closed 不变。仅两文件加 8 行，ruff、mypy、SPDX 等检查通过。",
+      "sig": "sig-quantization",
+      "sig_reason": "改动在 INC 量化封装的 FP8 线性层能力透传，属量化路径。",
+      "tags": [
+        "feature",
+        "low-risk",
+        "inc",
+        "fp8",
+        "weight-cache"
+      ],
+      "pr_number": 70179
+    },
+    {
+      "sha": "18936e9e24c777ca476bc1612e297f337688f503",
+      "comment": "为 vLLM 与 vLLM-Ascend 的 owner 源码拆分准备 PaddleOCR-VL 0.9B recipe：YAML 加上 Ascend 覆盖层插入标记，配方从支持模型索引页链接，共享的模型指引留在主仓文档；可选的 CUDA Paddle wheel 限定到 NVIDIA 并钉住文档解析辅助库版本。另按评审意见去掉核心默认配置的硬件白名单，默认配置继续面向当前与未来的兼容硬件，910B4 的 BF16 推荐改由 Ascend 覆盖层提供。",
+      "sig": "other",
+      "sig_reason": "只改 recipe YAML 与 docs 站点，不动引擎代码。",
+      "tags": [
+        "docs",
+        "low-risk",
+        "recipe",
+        "ascend",
+        "docs-site"
+      ],
+      "pr_number": 65894
+    },
+    {
+      "sha": "db504ca070c6051f253b18520fd9b3c159809cf5",
+      "comment": "ExampleConnector 是分离式 prefill/decode 示例里供调试用的 KV 连接器，此前文档没有说明其用途边界与存储要求。本 PR 在三处文档把它标注为仅限测试与调试：分离式 prefill 指南给该连接器和引用它的 MultiConnector 示例配置加说明，离线示例重复该范围，安全指南写明 shared_storage_path 需指向受信任的私有目录。mkdocs 严格构建与 Markdown lint 通过。",
+      "sig": "other",
+      "sig_reason": "纯文档改动，未触及连接器实现。",
+      "tags": [
+        "docs",
+        "low-risk",
+        "kv-connector",
+        "security-docs"
+      ],
+      "pr_number": 70699
+    },
+    {
+      "sha": "925eb4c0df20ed3afe49dc6c59e51236bfd98364",
+      "comment": "多模态编码器 CUDA graph 计划（#38175）的一部分，让 OCR 模型 dots.ocr 的视觉塔支持图捕获。DotsVisionTransformer 的 forward 拆成两段：prepare_encoder_metadata 计算旋转位置编码、补齐后的 cu_seqlens 与 CPU 侧 max_seqlen，其余为图内计算，eager 与图模式共用元数据代码。DotsOCRForCausalLM 继承 Qwen2VLEncoderCudaGraphMixin，只需实现捕获配置与捕获输入准备两个模型特有方法，因其图像塔无融合输入归一化、patch embedding 在 patchifier 之下。预算用框架默认区间，新增共享 ViT CUDA graph 测试与专项回归用例，并更新设计文档。",
+      "sig": "sig-omni",
+      "sig_reason": "落点是多模态模型 dots.ocr 的视觉编码器路径。",
+      "tags": [
+        "feature",
+        "medium-risk",
+        "multimodal",
+        "cuda-graph",
+        "vision-encoder"
+      ],
+      "pr_number": 63074
+    },
+    {
+      "sha": "9f20ef655b9c638768cbbc2a63e5f4d321ae64fc",
+      "comment": "块级 FP8 的 Triton GEMM 内核 _w8a8_triton_block_scaled_mm 之前用 int32 计算对 A、B、C 三个矩阵的行偏移，一旦 M×K、N×K 或 M×N 超过 2 的 31 次方，越界的行就会读错或写错地址。修复方式是启动侧按 numel() 是否超过该界设置 A_LARGE、B_LARGE、C_LARGE 标志，内核只在标志置位时把行索引拓宽到 int64，较小的调用编译出与原先相同的内核。早前版本无条件拓宽 A 和 C 的行，实测在 gfx950 上慢 4.3% 到 4.9%，按评审建议改成逐张量标志。为三个张量各加了越界测试，风格沿用 #63054，并更新了内核 benchmark 脚本。",
+      "sig": "sig-quantization",
+      "sig_reason": "修复对象是块级 FP8 量化 GEMM 内核本身的越界缺陷。",
+      "tags": [
+        "bugfix",
+        "medium-risk",
+        "fp8",
+        "triton",
+        "gemm"
+      ],
+      "pr_number": 66200
+    },
+    {
+      "sha": "356cac99cec394690a4004c0d61bca81aedbd37d",
+      "comment": "编码器缓存的 CPU 连接器 ECCPUConnector 此前在编码器分离部署的输出传输跳上只支持 NIXL/UCX。本 PR 新增 AMD 的 MoRI-IO 数据传输层，用 ec_transport=moriio 选择；新的 MoRIIODataTransport 实现既有 DataTransport 抽象基类，默认仍是 nixl，NIXL 路径、控制面、线协议与回退行为都不变。不需要新开端口：引擎与通知 socket 取操作系统分配的端口并随 agent 元数据传递，可与 #61764 的每 DP（数据并行）rank 侧信道端口组合使用。ec_enable_p2p 统一为所有传输的 P2P 开关，ec_enable_nixl 作为旧名继续接受；moriio 不强制 ec_cpu_bytes 上限。首个用户是 llm-d 的 ROCm 多模态指南，新增 1185 行，319 个单元测试通过。",
+      "sig": "sig-large-scale-serving",
+      "sig_reason": "为 MoRIIO 编码器缓存传输接入分离式服务连接器，属大规模服务链路。",
+      "tags": [
+        "feature",
+        "medium-risk",
+        "rocm",
+        "ec-connector",
+        "moriio"
+      ],
+      "pr_number": 63674
+    },
+    {
+      "sha": "07ec84a56da7d1ddff77bf10c8c3fdc437dd9fa6",
+      "comment": "FlashInfer 是 vLLM 在 NVIDIA 平台上调用的注意力与矩阵乘内核库。之前 CUDA 依赖清单还锁在 0.7.6 之前的版本，并且对 nvidia-cudnn-frontend 压了一条已经过时的兼容性上限。这次把 flashinfer 升到 0.7.6，同时按新版本的依赖要求把 nvidia-cudnn-frontend 的下限提到 1.33.0，删掉那条旧上限。Inkling 2 的 trtllm_bmm 算子调用也跟着改了，去适配新版本接口。整体只有两个文件、16 行新增 19 行删除。风险来自新版本内核的行为差异，覆盖要靠 CUDA 侧测试流水线。",
+      "sig": "sig-ci",
+      "sig_reason": "主旨是 CUDA 依赖清单的版本升级，只附带一处算子适配。",
+      "tags": [
+        "dependency-bump",
+        "medium-risk",
+        "flashinfer",
+        "cuda",
+        "requirements"
+      ],
+      "pr_number": 70075
+    },
+    {
+      "sha": "866e5fd8549866c217b09059b9d7a4f7f2fa77ce",
+      "comment": "Ubuntu 24.04 只自带 Python 3.12，所以之前 `Dockerfile.xpu` 用 apt 装 3.12，可同一份 Dockerfile 里又跑 `uv venv --python 3.14`，uv 于是偷偷下了一份独立的 CPython 3.14，镜像里出现两个解释器。这次改成和主 Dockerfile 一样的做法，从 deadsnakes PPA 安装 `python${PYTHON_VERSION}`，再用 `--no-python-downloads` 基于系统 Python 建 `/opt/venv`，另外支持 `DEADSNAKES_MIRROR_URL` 和 `DEADSNAKES_GPGKEY_URL` 两个源开关。作者重新构建镜像后确认 `/usr/bin/python3` 指向 3.14.10，base_prefix 落在 `/usr`。改动只有一份镜像文件，属于 Intel XPU 构建环境的一致性修复。",
+      "sig": "sig-ci",
+      "sig_reason": "只改 docker/Dockerfile.xpu 的构建镜像 Python 安装方式。",
+      "tags": [
+        "ci",
+        "low-risk",
+        "docker",
+        "xpu",
+        "build-env"
+      ],
+      "pr_number": 70738
+    },
+    {
+      "sha": "5474bd1bc8a1c6a2d16a9361c6b09006af026e94",
+      "comment": "Qwen3.5-27B-GPTQ-Int4 和 Qwen3.5-35B-A3B-GPTQ-Int4 两份 Intel Arc Pro B70 的 recipe 之前在引擎初始化阶段就失败，原因是 KV 缓存显存分配不出来。这次只改这两份 recipes 文件：27B 稠密模型把 TP（张量并行）从 1 提到 2，不再附加调度器和显存占比的限制；35B-A3B 这个混合专家模型保持 TP=1，改成 `max-num-seqs=128` 压低运行期显存占用。两者的 8192 token 上下文长度和多模态能力都不动，改动范围也限定在 Arc Pro B70 这一档硬件配置，不影响别的平台。作者在 vLLM 0.34.1rc1 开发版上验证两个模型都能正常启动，代价是 35B-A3B 的并发上限被压低了。",
+      "sig": "other",
+      "sig_reason": "改动只落在 recipes 模型配置 yaml，不涉及引擎或内核代码。",
+      "tags": [
+        "bugfix",
+        "low-risk",
+        "recipe",
+        "xpu",
+        "gptq"
+      ],
+      "pr_number": 70598
+    },
+    {
+      "sha": "43b5a7585b9fec9465d4a2440de0b0d869702ed7",
+      "comment": "Inkling 2 之前在 SM89 以下的卡上用不了 FP8 KV 缓存。低算力代跟上 Triton 没有原生 `fp8e4nv` 类型，也缺 `cvt.rn.f16x2.e4m3x2` 转换指令，`--kv-cache-dtype fp8` 会让注意力的低精度写入测试直接失败，Ampere 用户只能退回 BF16。这次分两条路补上：在 `ops/sconv.py` 里加了一条 6 步的软件编码，把 FP32 用饱和舍入转成 E4M3FN；在 `ops/attention_sm90.py` 里加了解包分支，把打包成 uint16 的 E4M3FN 读回来转 FP16，并用 softmax 缩放乘 256、分母乘 1/256 补回下溢掉的数值范围。SM89 走原生 FP8 KV，SM80 和 SM86 走软件路径，DSpark 草稿模型的 KV 继续强制 BF16。Ampere 与 Ada 用户现在能用 KV 缓存量化换显存，代价是多一层软件转换。",
+      "sig": "sig-quantization",
+      "sig_reason": "主旨是 KV 缓存量化 dtype 在低算力代 GPU 上的可用性。",
+      "tags": [
+        "feature",
+        "medium-risk",
+        "fp8-kv-cache",
+        "triton",
+        "inkling2"
+      ],
+      "pr_number": 70581
+    },
+    {
+      "sha": "5c71eb4fe3598949626d9195facdf37d84c020e5",
+      "comment": "KDA（Kimi Delta Attention，一种线性注意力）走 FlashInfer 的 CuTe DSL prefill 后端时，之前拿不到 prefill 过程内部按块对齐的状态检查点，这是 #69699 记录的 FlashInfer KDA 差距之一。这次给 `Glm5NextLinearAttention` 和 `KimiK3DeltaAttention` 都接上原生导出，按 32 token 对齐产出卷积和递归两套检查点状态，并新增 `kda_checkpoint.py` 承载检查点规划，元数据构造和 mamba 侧的 GDN 元数据一起调整。同时补了启动时的 JIT 预热，避免第一个请求现场编译内核。改动 539 行新增 45 行删除，横跨两个模型和 4 个测试文件，效果是这类线性注意力在 `kda_prefill_backend=flashinfer` 下可以由内核自己切段接续。",
+      "sig": "sig-model-performance",
+      "sig_reason": "线性注意力 prefill 内核的检查点导出与预热，属于内核侧性能改动。",
+      "tags": [
+        "performance",
+        "medium-risk",
+        "kda",
+        "linear-attention",
+        "prefill",
+        "flashinfer"
+      ],
+      "pr_number": 70664
+    },
+    {
+      "sha": "154fdf916000463e7ac2d7580eab8d09f2ce29d5",
+      "comment": "Qwen3.8-27B 的 recipe 之前没有 AMD 平台的验证记录。这次给 MI300X 和 MI325X 各加一条 verified 标记，FP8 变体下两块卡用 YAML anchor 共用同一段硬件覆盖：换成 rocm nightly 镜像，启动命令加 `--attention-backend ROCM_AITER_FA --kv-cache-dtype fp8`，环境里开 `VLLM_ROCM_USE_AITER=1`，其余参数走默认。默认 BF16 命令的 notes 里注明验证跑的是 FP8 检查点，指南也补了这两块卡的章节。作者在单卡 MI300X 和单卡 MI325X 上都用渲染出来的命令跑通了原生 262144 token 上下文的启动、推理与内容分离、流式和非流式工具调用。只改一份 recipes yaml，价值在于给出可直接复制的已验证配置。",
+      "sig": "other",
+      "sig_reason": "只改 recipes 模型配置 yaml，补的是文档站可见的硬件验证记录。",
+      "tags": [
+        "docs",
+        "low-risk",
+        "recipe",
+        "rocm",
+        "mi300x"
+      ],
+      "pr_number": 65021
+    },
+    {
+      "sha": "612b02ef61124d4379e8da589f292197be587b44",
+      "comment": "分离式编码部署（EPD，把视觉编码器和 prefill、decode 拆成独立角色）之前把每个视频的参数切分写在代理脚本里，#70167 只是第一版，模型自己的处理器复用不到。这次把切分上移到共享的多模态处理层，代理只转发每个视频的原始下标和父视频总数。处理器用一个轻量共享声明模块讲明自己支持哪些逐视频字段和作用域：Qwen3-VL 支持 `fps` 和 `num_frames`，HYV4 和 HYV4-Flash 支持 `second_per_grid_ts`。共享层负责解析生效参数、给编码子请求和缓存未命中挑出逐视频取值、协调缓存键生成，HYV4 另挂模型专属钩子处理时序校验、元数据规范化和缓存标识。普通参数剥掉位置元数据后原样透传，已知不支持的逐视频列表会被拒绝。改动 13 个文件、上千行，测试覆盖 Qwen2-VL、Qwen3-VL、HYV4 和编码器连接器。",
+      "sig": "sig-large-scale-serving",
+      "sig_reason": "主旨是分离式编码部署的编码器缓存分片与缓存键协调。",
+      "tags": [
+        "refactor",
+        "high-risk",
+        "epd",
+        "encoder-cache",
+        "multimodal",
+        "video"
+      ],
+      "pr_number": 70365
+    },
+    {
+      "sha": "765e83ab406f47b0565c4f0bb6f4192dda4cb4d0",
+      "comment": "KV 缓存 CPU 卸载层有个 `async_init` 开关，把卸载用的共享区域放到后台初始化，避免启动时同步等。之前这个选项只在 CUDA 上生效，XPU 上即使配了也会被打警告关掉，是 #66583 留下的平台限制。这次把平台判断放宽，XPU 上 `async_init=True` 正常接受，同时把只有 CUDA 才需要的 `cudaThreadExchangeStreamCaptureMode` 保护改成非 CUDA 平台跳过，`kv_offloading_usage.md` 用法文档同步更新。作者在 torch 2.15.0+xpu 上跑了两轮：卸载工厂与共享区域测试 166 条通过，整组 xpu-cpu-offload 测试 1147 通过、42 跳过，只剩分层卸载的一条 P2P 生命周期端到端用例失败。影响面小，Intel 平台的卸载配置不再被静默降级。",
+      "sig": "sig-large-scale-serving",
+      "sig_reason": "改动在 v1/kv_offload 的 CPU 卸载层，属于 KV 缓存卸载能力。",
+      "tags": [
+        "feature",
+        "low-risk",
+        "kv-offload",
+        "xpu",
+        "async-init"
+      ],
+      "pr_number": 70522
+    },
+    {
+      "sha": "3acad5955faf70d2e64a0f56ca15aef685d870b2",
+      "comment": "DSpark 是一种投机解码的草稿模型方法，它的批量分片顺序采样要把各卡上的 token 用 all-gather 收拢。之前这条路在 Intel XPU 上找不到可用通信后端，会静默退回复制模式，测试里的分片状态断言拿到的是 (True, False) 而不是 (True, True)，后面还跟着 240 秒的显存清理超时。这次把相关能力从 `cuda_communicator.py` 提到 `base_device_communicator.py`，让 XPU 走 XCCL 支持分片顺序采样和 token all-gather，CUDA/PyNCCL 原路径保持不变。测试侧改成在等显存释放之前先显式关闭引擎，并在 Intel 的双卡流水线里打开 MTP（多 token 预测）与 DSpark 的分片采样用例。两块 Arc Pro B60 上等价性测试从失败变为 154.91 秒通过。",
+      "sig": "sig-spec-decode",
+      "sig_reason": "改动主体在 spec_decode/dspark 草稿器的采样分片路径上。",
+      "tags": [
+        "feature",
+        "medium-risk",
+        "spec-decode",
+        "dspark",
+        "xpu",
+        "sharded-sampling"
+      ],
+      "pr_number": 68598
+    },
+    {
+      "sha": "375b48aaf47d17190ee7e436261bf166da2938a0",
+      "comment": "compressed-tensors 的 W8A8 INT8 稠密线性层之前没有声明「权重已预处理」这项能力，从 IPC 权重缓存加载时会把加载后的转置和 scale 准备再重复做一遍。这次只在 `compressed_tensors_w8a8_int8.py` 里加 24 行，把能力从所选内核和量化配置推导出来：channel-wise、对称 dynamic-token 的 INT8 权重配 CUTLASS 或 Triton 稠密内核时才算支持，走 IPC 缓存加载时跳过那次重复预处理。静态/非对称、tensor-wise 以及不支持的 INT8 后端仍然照原样拒绝，不会悄悄跑成错误布局。作者说明这与 #64738 的 compressed-tensors FP8 Marlin、#69542 的 WNA8 激活内核选择、#54316 的 CUTLASS INT8 架构回退是不同问题。验证在 Verda B300 上用 tinyllama 的 W8A8 channel 检查点完成，改动文件的 ruff、mypy、SPDX 检查都通过。",
+      "sig": "sig-quantization",
+      "sig_reason": "改的是 compressed-tensors W8A8 INT8 量化方案的能力声明。",
+      "tags": [
+        "feature",
+        "low-risk",
+        "w8a8-int8",
+        "compressed-tensors",
+        "weight-cache"
+      ],
+      "pr_number": 70161
+    },
+    {
+      "sha": "e11889cc51e9a66245a700c5551c9c0d03912f42",
+      "comment": "Rust 前端的 fastokens 分词后端之前自己手抄了一份库内的普通文本编码流水线，DeepSeek-V3 系列的 prompt 要走三段 PCRE2 正则切分，而且跑在 rayon 的全局线程池上。这次改成直接调库自带的 `Tokenizer::encode_ordinary`，一个文件净删 78 行。DeepSeek-V3、V3.2、V4、V4.1 因此走 fastokens 自己的 DeepSeek 扫描器，也不再占全局池。原来那份手抄代码已经融合过的形状，也就是 Sequence([Split, ByteLevel]) 这一类，包括 Qwen 和 cl100k、o200k 风格的词表，路径保持不变，只是顺带变快。作者确认 token id 完全一致：既有的普通编码测试通过，新旧实现在真实词表上输出相同 id。GB200 上 DeepSeek-V3 系列的智能体请求前端 CPU 开销降了约 4 倍。",
+      "sig": "sig-core",
+      "sig_reason": "改动在 Rust 前端的分词器实现里，属于前端引擎侧优化。",
+      "tags": [
+        "performance",
+        "low-risk",
+        "rust-frontend",
+        "tokenizer",
+        "fastokens"
+      ],
+      "pr_number": 70737
+    },
+    {
+      "sha": "a35ce48cafae7a4747161a9b3ffd3aa697361dca",
+      "comment": "MiniCPM5 输出的是 XML 风格的工具调用，之前的解析器在流式和非流式两种模式下各走一套逻辑，行为不一致：CDATA 里的原始标记会被吃掉，参数结束标签缺失时整段解析失败，两个相邻调用挤在同一个流式增量里时只吐出一个。这次把两种模式合并到同一个解析器，注册名是 `minicpm5`，保留 CDATA 内的字面标记文本，缺尾标签时能把参数恢复出来，同一增量里的相邻调用也会逐个发出。测试文件跟着重写，合计 395 行新增 572 行删除，净减 177 行。作者在 CPU 环境配 OpenAI SDK 2.44.0 跑该解析器测试，93 条通过、耗时 21.97 秒。风险集中在 MiniCPM5 这一条工具调用解析路径上。",
+      "sig": "sig-core",
+      "sig_reason": "改的是 OpenAI 兼容接口侧的工具调用解析器。",
+      "tags": [
+        "bugfix",
+        "medium-risk",
+        "tool-parser",
+        "minicpm5",
+        "streaming"
+      ],
+      "pr_number": 69128
+    },
+    {
+      "sha": "bb77062e331c2bc3c09d2de357df2cc94b64f141",
+      "comment": "vLLM 里 GPU、XPU、CPU 共用同一批 Triton 内核，但 BLOCK_SIZE 只能按 GPU 默认值写死，别的加速器跑得慢、JIT 编译也久。作者给的例子是 Arm CPU 上 _compute_slot_mappings_kernel 把 BLOCK_SIZE 调成 16 之后，编译从 126 秒降到 0.45 秒，运行快 50 倍，对应 issue #65391。这次改用 triton.heuristics 加一层可调机制，CPU、XPU 以及插件式平台通过 register_triton_kernel_overrides 覆盖默认值，替掉原来散在各处的平台 if-else 判断。改动落在平台接口、Triton 分发器和 top-k/top-p 采样内核上，并补了分发器的测试。代价是每个平台要自己维护一份覆盖表。",
+      "sig": "sig-model-performance",
+      "sig_reason": "主旨是让共用的 Triton 内核按平台调 BLOCK_SIZE，属于内核侧性能机制。",
+      "tags": [
+        "feature",
+        "medium-risk",
+        "triton",
+        "block-size",
+        "xpu",
+        "cpu"
+      ],
+      "pr_number": 65708
+    },
+    {
+      "sha": "4c0941508adbd4d8a6eb5d455e9ba281c2429743",
+      "comment": "LoRA 的 Triton 工具函数之前直接用 torch.cuda 取当前设备，非 CUDA 后端拿不到正确设备。这一行改成走 current_platform 的设备抽象，让 XPU、ROCm 之类平台和 CUDA 共用同一条路径。改动只有一行，属于跨平台适配修正。",
+      "sig": "sig-model-performance",
+      "sig_reason": "修正点在 LoRA 的 Triton 内核工具函数里，是内核侧的设备适配。",
+      "tags": [
+        "bugfix",
+        "low-risk",
+        "lora",
+        "triton",
+        "device-abstraction"
+      ],
+      "pr_number": 70710
+    },
+    {
+      "sha": "a1d645a6eeeb5e4237de6d25f2257168de5b5755",
+      "comment": "Kimi K3 原生的 AttnRes CUDA 内核，在输入来源跨三个分块（num_blocks 6 到 8）且这次调用同时带 delta 和输出归一化时，同样的输入会算出不同结果。原因是共享内存被复用的地方缺同步，读写顺序取决于线程束（warp）的调度。这次补上缺失的屏障。作者给的数字是 main 分支上 num_blocks 为 6 和 7 时分别有 3.0% 和 2.4% 的元素不稳定，最大偏差 4.8；加屏障后重复调用逐位一致，原本稳定的行也逐位不变，没有可测的性能损失。这类不确定性会破坏 batch 不变性，排查线上结果抖动时也容易被误判成模型问题。",
+      "sig": "sig-model-performance",
+      "sig_reason": "注意力残差 CUDA 内核的竞态修复，问题在 kernel 侧。",
+      "tags": [
+        "bugfix",
+        "medium-risk",
+        "cuda-kernel",
+        "kimi-k3",
+        "race-condition"
+      ],
+      "pr_number": 70553
+    },
+    {
+      "sha": "fae75f425369fc2786776df975d74243e8668cb2",
+      "comment": "vllm preload 打包编译缓存时先写一份 JSON 清单再压 tar，多个 rank 同时往共享目录装文件还会互相覆盖临时文件。这是 preload 与 weight_cache 四连重构里的第 2 条。现在打包简化成单遍、不带清单的 tar 流程，并新增 atomic_write_bytes，用临时文件加 os.replace 做原子落盘、失败时清理临时文件，DiskArtifactStore.put 和编译缓存解压都复用它。这样多 rank 往 FLASHINFER_CUBIN_DIR、FLASHINFER_WORKSPACE_BASE 写入时的 .tmp 竞争就消失了。净减 39 行，接口行为不变。",
+      "sig": "sig-core",
+      "sig_reason": "改的是模型加载侧 preload 与 weight_cache 的缓存打包实现。",
+      "tags": [
+        "refactor",
+        "medium-risk",
+        "preload",
+        "weight-cache",
+        "atomic-write"
+      ],
+      "pr_number": 70533
+    },
+    {
+      "sha": "2ff5b483730d16bd7d586b14b11c091a57005a6b",
+      "comment": "preload 之前用 plan_local_ranks 枚举四元组来安排每个节点跑哪些 rank，还要 _reject_unsupported_parallelism 单独拦不支持的并行组合，状态散在两套逻辑里。这是四连重构的第 1 条。现在改成返回一段连续的本节点全局 rank 区间，数据并行号 dp_rank 和 rank_in_dp 由 WeightCacheDaemon 用 divmod 算出来。launcher 的就绪跟踪改成直接看服务进程表加一个 pending 集合，_HealthState 的锁和布尔量换成 threading.Event。同时补了 --data-parallel-size-local 除不尽时的校验。净减 128 行，功能不变，少了一份容易和实际状态脱节的记账。",
+      "sig": "sig-core",
+      "sig_reason": "重构对象是 preload 命令行入口和权重缓存守护进程的进程管理。",
+      "tags": [
+        "refactor",
+        "medium-risk",
+        "preload",
+        "cold-start",
+        "data-parallel"
+      ],
+      "pr_number": 70532
+    },
+    {
+      "sha": "94e09ea83c2bc6fcdf169fe80694dfb9b97f14c1",
+      "comment": "MTP（多 token 预测）在 num_speculative_tokens 大于 1 时，Model Runner V2 的自回归草稿模型想一次构建元数据、多个草稿步复用，前提是每个注意力分组的元数据构造器都声明 supports_draft_decode_metadata_update。Qwen3.8-Flash-Next 的 QSA 侧缓存构造器没实现这个接口，后端 QWEN4_EXP_EXP_QSA_STATE 会让日志报不支持回退，于是每个草稿步都为整个模型重建一遍元数据。这次让该构造器补上 update_draft_decode_metadata，照 DeepseekSparseSWA 的更新方式，在元数据自带的持久张量上就地重启它自己的 _build_qsa_metadata_kernel，刷新 token_to_req、logical 这些字段。同时加了参考测试。省掉的是草稿阶段的逐步重建开销，收益随草稿步数增加。",
+      "sig": "sig-spec-decode",
+      "sig_reason": "目的是让推测解码的多步草稿复用注意力元数据，避免逐步重建。",
+      "tags": [
+        "performance",
+        "medium-risk",
+        "spec-decode",
+        "qsa",
+        "attention-metadata"
+      ],
+      "pr_number": 58449
+    },
+    {
+      "sha": "e0e519327bd76b8838d1da95d4588346c84e02c7",
+      "comment": "分离式 prefill/decode 部署里，decode 节点以前处理多模态请求必须配上编码器缓存连接器或者相关传输参数，否则只带元数据的输入进不来。这条从 #68853 拆出来单独落地：Python 版 /inference/v1/generate 现在允许纯 KV 的 decode worker 接受只带元数据的多模态条目，直接用 prefill 节点远端算好的 KV 缓存，decode 侧不配连接器也行。条件是请求显式带上 do_remote_prefill: true，且这个 worker 本身是多模态 KV 消费者；mm_metadata 的线上格式没动。KV 覆盖不到某个条目时复用 #66928 的缺输入保护，已有的走连接器的 Generate 和 Chat Completions 行为不变。验证用 Qwen3-VL-2B 在 3 张 GB200 上跑 1 编码器加 1 prefill 加 1 decode，输出 token 与全量媒体基线一致；缺传输参数或者把请求发给非 KV 消费者都返回 400。",
+      "sig": "sig-large-scale-serving",
+      "sig_reason": "改的是分离式 prefill/decode 下 KV 消费者的输入通路，属于大规模服务。",
+      "tags": [
+        "feature",
+        "medium-risk",
+        "pd-disaggregation",
+        "kv-connector",
+        "multimodal",
+        "frontend"
+      ],
+      "pr_number": 70011
+    },
+    {
+      "sha": "24bf1ef10180c6c773ac67ef722877e0f0b4ab22",
+      "comment": "数据并行部署时 0 号 rank 的 coordinator 要等其他 rank 发布 ZMQ 地址，这段等待时间之前写死，节点多、机器慢或者镜像冷启动时只能改代码。这次在 ParallelConfig 加了 data_parallel_coordinator_timeout，可以用 --data-parallel-coordinator-timeout 或者 serve YAML 里的同名字段设置，取值 1 到 2147483 秒，默认 120，上限对齐 poll() 用的 32 位有符号毫秒超时。该字段被排除在并行编译缓存和数据并行兼容性哈希之外，改它不会触发重编译。coordinator 没能发布地址时，父进程会把它清理掉。回归测试用受控子进程和一秒就绪期限，另外覆盖了命令行到配置的传递和边界值。",
+      "sig": "sig-large-scale-serving",
+      "sig_reason": "面向数据并行 coordinator 的启动配置，属于大规模服务这条线。",
+      "tags": [
+        "feature",
+        "low-risk",
+        "data-parallel",
+        "config",
+        "startup-timeout"
+      ],
+      "pr_number": 68635
+    },
+    {
+      "sha": "e69335c6a72bc25ac40d636e6ddf6811f0d188de",
+      "comment": "KV 缓存卸载到 CPU 这一层之前只有驱逐计数，看不到一个 chunk 在 CPU 内存里待了多久、有没有被用过，也就没法判断分层策略划不划算。这次实现 #67909：容量满触发驱逐时上报每个 chunk 的存活时长，被用过的额外上报空闲时长和首次被用之前的等待时长，驱逐计数按 ever_used 分开。chunk 算用过是指真的被请求过，包括调度上的 CPU 到 GPU 加载、P2P 取回或者 KVCR 固定；offer、提升和被放弃的查找不计。次级层通过 ParentManager.on_demand 上报对等节点的需求，Rust 侧的调度器指标同步接上。验证在 1 张 H100 上 1772 个卸载相关测试通过，6 个 test_dcp_partial_tail 开头的失败在基线上同样失败；Qwen2.5-1.5B-Instruct 配 400 MiB CPU 层实测 894 次驱逐，其中 189 个用过、705 个没用过。",
+      "sig": "sig-large-scale-serving",
+      "sig_reason": "给 CPU 层 KV 缓存卸载补驱逐指标，属于多级 KV 缓存这条线。",
+      "tags": [
+        "feature",
+        "medium-risk",
+        "kv-offload",
+        "metrics",
+        "cpu-tier"
+      ],
+      "pr_number": 68178
+    },
+    {
+      "sha": "1b9e16f8bf271dbbf4690f4ded3ece12a4e962fe",
+      "comment": "#45993 已经删掉 MiniMaxText01、MiniMaxM1、MiniMaxVL01 这几个模型，但 MiniMaxText01LinearAttention 这一层和它自带的缓存清理、prefill 辅助函数还留着，339 行没人调用，BailingMoeV25 那边早就重新实现了一遍。这次把 minimax_linear_attn.py 整个删掉，还在用的四个小工具搬进 bailing_linear_attn.py，包括 linear_attention_decode、jit_linear_forward_prefix、_build_slope_tensor 和 vllm::linear_attention 这个自定义算子。顺带清掉测试、文档和 Buildkite 配置里的残留引用。属于死代码清理，推理行为不变，风险主要在算子搬移后名字和注册路径要对上。",
+      "sig": "sig-core",
+      "sig_reason": "删除已废弃模型层并迁移仍在用的线性注意力工具，属于模型层代码清理。",
+      "tags": [
+        "refactor",
+        "low-risk",
+        "dead-code",
+        "linear-attention",
+        "minimax"
+      ],
+      "pr_number": 70362
+    },
+    {
+      "sha": "8aceb9705f305981c03048e14afb458f2e94eb12",
+      "comment": "DefaultModelLoader 校验 num_threads 时只判断是否正数，漏掉了布尔类型，True 会被当成 1 通过并悄悄退化成单线程加载。这次显式拒绝 bool 输入，原来抛 ValueError 的约定不变，并在 test_registry.py 补了用例，覆盖 True 被拒和正整数照常接受。",
+      "sig": "sig-core",
+      "sig_reason": "改的是模型加载器的参数校验，属于核心引擎的配置入口。",
+      "tags": [
+        "bugfix",
+        "low-risk",
+        "model-loader",
+        "validation"
+      ],
+      "pr_number": 69793
+    },
+    {
+      "sha": "42e8d5bd901e68f69efa5f87be78ab6225dbd8a0",
+      "comment": "/v1/responses 上 execution 标成 client 的 tool_search 工具之前会在渲染聊天模板前被丢掉，模型根本看不到它；后续轮次带回 tool_search_call 或 tool_search_output 条目时又直接报 400，提示不支持这种输入类型。延迟加载的函数还带着 defer_loading: true 进模板，模板里只列名字没有 schema，等于让模型去调一个它没见过定义的工具。这次实现 #68791 的第 1 到 4 点：get_function_tools 把 tool_search 当作一个函数工具渲染，和已有的 function、自定义工具写法并列，这样聊天模板和工具调用语法看到的是同一份定义；客户端给了 description 和 parameters 就用，否则退化成只有 query 一个参数的 schema。调用结果按 tool_search_call 条目返回，协议和流式事件一起改。改动 1351 行集中在 OpenAI 兼容的 responses 入口，测试覆盖了非流式、流式和协议三块。",
+      "sig": "sig-core",
+      "sig_reason": "落在 OpenAI 兼容 responses 接口的工具调用渲染，属于前端接口能力。",
+      "tags": [
+        "feature",
+        "medium-risk",
+        "openai-api",
+        "tool-search",
+        "responses-api"
+      ],
+      "pr_number": 69211
+    }
+  ]
+}
