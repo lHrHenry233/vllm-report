@@ -1,0 +1,285 @@
+{
+  "date": "2026-12-02",
+  "repo": "vllm-project/vllm",
+  "generated_at": "2026-12-02T11:35:51+08:00",
+  "daily_summary": "## 今日概览\n19 条（抓于当日上午，全天仍在进行）。两条主线。一是 CPU 侧 KV 卸载与分层存储成体系推进：canonical 分层存储改为只统计唯一的 KV 头副本，让张量并行度大于 KV 头数时的复制缓存能跨张量并行大小持久化复用（#62160）；LHBNC 布局下块只在单个 head 内连续，此前 OffloadingConnector 按打包缓存注册，重载后静默返回错误文本，现改为按每个 head 注册（#69883）；CPU 层开始把 kv_hints 里的 cpu.retain 与 cpu.release 当尽力而为的保留租约执行，LRU 与 ARC 先淘汰未保留块（#70151）；ECCPUConnector 把 CPU 层状态接入事件流，条目真正就绪后才发布 medium 为 CPU 的 ECStored（#70932）；配套补滑动窗口注意力的 canonical 张量并行往返测试（#62861）。二是 ROCm 与 Hopper 的内核融合与后端选择：GLM-5.3-Flash 在 Hopper 上把 specialized decode 从单层边界扩展到 router 之后的整段收尾，端到端吞吐提升 11.8%~12.0%（#70003）；Kimi-K3 的 MoE 前端把三个 BF16 矩阵乘合并成一个（#66736）；CDNA4 新增 AITER Triton 的 MXFP8 稠密线性后端（#64089）。此外接口侧有一处客户端可见的改动：媒体 URL 不可达时从 500 改为 422（#63916）。\n\n## 今日重点\n\n### NVIDIA\n- **GLM-5.3-Flash 的完整 specialized decode**：Hopper 上张量并行 decode 此前只融合「目标 all-reduce 加 mHC 加 RMSNorm」这一层边界。本次把融合扩展到周边各阶段：router 调起 Triton 专家后，top-k finalize、共享专家相加、张量并行 all-reduce、mHC 与 RMSNorm 合成一步；KDA 核心改为融合 CuTe 内核，涵盖 conv、F_B 投影、递推与门控 RMSNorm；稀疏 MLA 把 W_UK 投影与 KV 缓存写入融合后交给 FlashInfer SM90。改动后对符合条件的 Hopper 张量并行 4 部署默认开启 latency_specialized，端到端吞吐提升 11.8%~12.0%，并补齐六个单测（#70003）。\n\n### AMD / ROCm\n- **Kimi-K3 的 MoE 前端合并**：gfx950 配 AITER 时，把专家选择前端的三个 BF16 矩阵乘——路由、路由潜在降维、共享专家 gate_up——合并成一个 6016x7168 的大矩阵乘。加载后一次性拼接权重、原始三个权重变成该缓冲区的视图；对 257 到 4096 token 的步长用一次 FP32 torch.mm 加 AITER 已有的 moe_situ_epilogue 收尾，三次矩阵乘加一次激活变成一次矩阵乘加一个收尾（#66736）。\n- **CDNA4 的 MXFP8 稠密线性后端**：新增调用 AITER Triton gemm_afp8wfp8 的 MXFP8 后端，排在已有的 FlyDSL 内核之后，只认领 AITER 提供调优配置的 N、K 形状，其余原样落到 DotScaled。15 个调优形状中 FlyDSL 保留 9 个，本内核新增 6 个，主要是 DeepSeek V4.1 张量并行 4 的注意力形状和部分 MiniMax-M3 张量并行 8 形状。需注意指定 --linear-backend aiter 会接管全部 MXFP8 形状，未调优的走默认分块、比 DotScaled 更慢（#64089）。\n- **镜像与测试**：vllm-openai 的 ROCm 镜像固定安装 amd-kernels 某个 12 月 1 日构建，此前几个走 gfx950 路由的开放 PR 各自携带不同的 Dockerfile 锁定，改由镜像统一提供；主干上还没有代码导入该包，合入后行为无变化（#70981）。异步调度精度测试允许 BF16 参考自身的舍入误差：被测内核不变，被 BF16 参考拒绝的请求再用 FP32 参考复核一次并打印出来，此前是靠换掉 ROCm 默认内核来绕过偶发失败（#70456）。\n\n### Intel XPU\n- **NIXL 的 KV 传输走 UCX ze_ipc**：为 XPU 的 NIXL KV 缓存传输启用 Level Zero 进程间通信。Dockerfile.xpu 改为从固定提交构建 UCX，因为 ze_ipc 支持还没进任何正式发行版。测试侧修掉分离式 prefill/decode 精度脚本里按实例设置 ZE_AFFINITY_MASK 的老做法——那样 decode 进程看不到 prefill 的卡，驱动接受 IPC 句柄但访问内存会失败；现在基线、prefill、decode 共用同一掩码，各实例改用 --device-ids 选卡（#60025）。\n- **recipe 排除不支持的变体**：GPT-OSS-120B 的 AMD Quark 量化变体在 Intel Arc Pro B60 和 B70 上因 XPU 后端不支持 Quark 量化而在启动时报错，每周 XPU 验证已复现；本次用变体已有的 supported_hardware 机制把它限制到 MI355X，不动 schema 与运行时（#70982）。\n\n### 跨平台 / 引擎通用\n- **CPU 卸载与分层存储**：canonical 分层存储此前按物理 rank 计数定容量，张量并行度大于 KV 头数时缓存会在各 rank 上复制，导致无法跨张量并行大小持久化与复用；本次改为只统计唯一的 KV 头副本，worker 的 mmap 填充也限制在去重后的行内，默认 CPU 卸载与非 canonical 布局保持不变（#62160）。VLLM_KV_CACHE_LAYOUT=LHBNC 且开启可扩展 KV 缓存时，块步长为 N*C 字节而整页为 H*N*C 字节，注册时误按打包缓存处理、每块只复制了一层一个 head 的数据，重载后静默返回错误文本；现在块步长小于页长时按每个 head 注册一个张量（#69883）。CPU 层把 ReqContext.kv_hints 里的 cpu.retain 与 cpu.release 当尽力而为的保留租约执行：带 retain 的请求结束时驻留块标记保留，LRU 与 ARC 先淘汰未保留块，租约按调度结束时刻起算 TTL、在淘汰和重写前惰性检查，空闲引擎不需要后台任务（#70151）。ECCPUConnector 接入编码器缓存事件流，条目真正就绪后发布 medium 为 CPU 的 ECStored、FIFO 淘汰时发布 ECRemoved，因读取失败或重试而在就绪前丢弃的条目不发事件，需用 --ec-events-config 显式开启（#70932）。测试侧补上滑动窗口注意力的 canonical 字节往返用例，覆盖张量并行 1 到 2 与 2 到 1 两个方向（#62861）。\n- **接口**：image_url、video_url、audio_url 的主机解析不到或连不上时，此前重试耗尽返回 HTTP 500、与真正的服务端错误混在一起；本次把域名解析失败、连接错误、超时以及媒体源返回 5xx 统一改为 422，错误文案是通用描述、不回显解析出的地址，EMFILE 与 ENOMEM 这类本地资源耗尽仍返回 500（#63916）。\n- **治理与文档**：PR 模板重构为 Motivation、Modifications、Result 加可选 Details 四段，作者说明动因是大量由 agent 撰写的 PR 描述难以提取关键信息、每日新增 PR 评审成本高（#70884）。Claude Code 只要在工作目录或上层看到 CLAUDE.md 就跳过 AGENTS.md，贡献者自己的文件会悄悄丢掉全部指引；本次给每个 AGENTS.md 配一个只含导入行的同名 CLAUDE.md 存根，pre-commit 检查从禁止 CLAUDE.md 改为要求这种存根（#70869）。AGENTS.md 本身也做了精简，把机械性规则拆到按需加载的引用文件，并强调避免外挂式修补、先找根因（#70868）。Amazon-FMR 的 Ergo（总参数 1.1T、激活 55B 的 MoE）新增 recipe 与官方多架构镜像引用，预设覆盖 8 卡 B300、GB300 与 GB200 托盘、8 卡 H200，全部开启 DSpark 投机解码草稿（#71113、#71118）。\n\n## 需要关注\n- LHBNC 布局下的静默错误文本（#69883）此前不报错只出错答案，用 VLLM_KV_CACHE_LAYOUT=LHBNC 配可扩展 KV 缓存的部署值得回查历史结果。\n- 媒体 URL 不可达的状态码从 500 变成 422（#63916），按 5xx 做重试或告警的客户端需要同步调整。\n- XPU 的 NIXL 传输依赖从固定提交构建的 UCX（#60025），后续要换回稳定发行版；MXFP8 稠密线性指定 --linear-backend aiter 会接管全部形状，未调优的反而更慢（#64089）。\n- 当日仍在进行，晚间合入的部分留到下一轮补。\n",
+  "sig_summaries": {
+    "sig-large-scale-serving": "6 条，全部落在 CPU 侧 KV 卸载与分层存储上，是这个方向少见的成体系一天。\n- **canonical 布局的容量与注册**：张量并行度大于 KV 头数时，分组注意力的缓存会在各 rank 上复制，而 canonical 分层存储按物理 rank 计数定容量，导致无法跨张量并行大小持久化与复用；本次改为只统计唯一的 KV 头副本，worker 的 mmap 填充也限制在去重后的行内，默认 CPU 卸载、非 canonical 布局与现有多头潜在注意力复制语义都不变（#62160）。另一条修的是静默错误：VLLM_KV_CACHE_LAYOUT=LHBNC 且开启可扩展 KV 缓存时，块只在单个 head 内连续，块步长为 N*C 字节而整页为 H*N*C 字节，注册时误按打包缓存处理、每块只复制一层一个 head 的数据，从 CPU 层重载后会静默返回错误文本；现在块步长小于页长时按每个 head 注册一个张量（#69883）。\n- **保留租约与事件可见性**：CPU 层把 ReqContext.kv_hints 里的 cpu.retain 与 cpu.release 当尽力而为的保留租约执行，带 retain 的请求结束时驻留块被标记保留，LRU 与 ARC 先淘汰未保留块，实在没有别的才淘汰保留块；租约按调度结束时刻起算 TTL、在淘汰和重写前惰性检查，空闲引擎不需要后台任务，未知或格式非法的动作直接忽略（#70151）。ECCPUConnector 把 CPU 层接入编码器缓存事件流：条目真正就绪后发布 medium 为 CPU 的 ECStored、先进先出淘汰时发布 ECRemoved，因读取失败或重试而在就绪前丢弃的条目不发事件，需要通过 --ec-events-config 显式开启（#70932）。\n- **XPU 的分离式传输与测试覆盖**：为 XPU 的 NIXL KV 传输启用 UCX 的 Level Zero 进程间通信，Dockerfile.xpu 改为从固定提交构建 UCX，因为该支持尚未进入任何正式发行版；测试侧修掉按实例设置 ZE_AFFINITY_MASK 的做法，改为基线、prefill、decode 共用同一掩码、各实例用 --device-ids 选卡（#60025）。测试补上滑动窗口注意力的 canonical 字节往返用例，覆盖张量并行 1 到 2 与 2 到 1 两个方向、仅滑动窗口与全注意力混合两种缓存组（#62861）。\n",
+    "other": "6 条，治理文档占一半，另一半是 recipe。\n- **agent 协作规范**：PR 模板重构为 Motivation、Modifications、Result 加可选 Details 四段，要求前三段简明自洽，动因是大量由 agent 撰写的 PR 描述难以提取关键信息、每日新增 PR 的评审成本高（#70884）。Claude Code 只要在工作目录或上层看到 CLAUDE.md 就跳过 AGENTS.md，贡献者自己的文件会悄悄丢掉全部指引；本次给每个 AGENTS.md 配一个只含导入行的同名 CLAUDE.md 存根，pre-commit 从禁止 CLAUDE.md 改为要求存根，并拒绝 AGENTS.md 旁边任何非存根的 CLAUDE.md，作者注明这相当于部分回滚先前的做法（#70869）。AGENTS.md 本身聚焦最重要的设计原则，把机械性规则拆到按需加载的引用文件，强调避免外挂式修补、追求最大简单性、先找根因而非掩盖症状（#70868）。\n- **recipe**：Amazon-FMR 的 Ergo（总参数 1.1T、激活 55B 的 MoE，配 DSpark 投机解码草稿）新增 recipe，变体有默认 MXFP4 专家量化、MXFP8 与加载时量化专家的 bf16 三种，预设覆盖 8 卡 B300 单机、两或四个 GB300 与 GB200 托盘、8 卡 H200，所有预设都开 DSpark；Blackwell 预设让 MoE 走 DeepGEMM MegaMoE，H200 用 Marlin 专家内核（#71113）。配套把镜像从开发标签换成官方 vllm/vllm-openai:amazon-fmr-ergo，官方镜像是多架构的、携带的构建提交与验证用的一致，原验证结论可直接沿用（#71118）。GPT-OSS-120B 的 AMD Quark 量化变体在 Intel Arc Pro B60/B70 上因 XPU 后端不支持 Quark 量化而启动报错，本次用变体已有的 supported_hardware 机制把它限制到 MI355X（#70982）。\n",
+    "sig-model-performance": "2 条，一条是端到端已量化的融合扩展，一条是矩阵乘合并。\n- GLM-5.3-Flash 在 Hopper 上的张量并行 decode 此前只融合「目标 all-reduce 加 mHC 加 RMSNorm」这一层边界，本次扩展到周边各阶段：router 调起 Triton 专家后，top-k finalize、共享专家相加、张量并行 all-reduce、mHC 与 RMSNorm 合成一步，KDA 核心改为融合 CuTe 内核并涵盖 conv、F_B 投影、递推与门控 RMSNorm，稀疏 MLA 把 W_UK 投影与 KV 缓存写入融合后交给 FlashInfer SM90。对符合条件的 Hopper 张量并行 4 部署默认开启 latency_specialized，端到端吞吐提升 11.8%~12.0%，并补六个 specialized decode 单测（#70003）。\n- Kimi-K3 在 gfx950 配 AITER 时，把专家选择前端的三个 BF16 矩阵乘（路由、路由潜在降维、共享专家 gate_up）合并成一个 6016x7168 的矩阵乘：加载后一次性拼接权重、原始三个权重变成该缓冲区的视图，对 257 到 4096 token 的步长用一次 FP32 torch.mm 加 AITER 已有的 moe_situ_epilogue 收尾，三次矩阵乘加一次激活变成一次矩阵乘加一个收尾（#66736）。\n",
+    "sig-quantization": "2 条，都是 ROCm 稠密线性后端与量化内核配套。\n- CDNA4（gfx950）新增 AITER Triton 的 MXFP8 稠密线性后端，调用 gemm_afp8wfp8，支持 OCP MX 格式的 1x32 E8M0 缩放因子。它排在已有的 FlyDSL 内核之后，只认领 AITER 提供调优 Triton 配置的 N、K 形状，其余形状原样落到 RocmDotScaledMxfp8LinearKernel；15 个调优形状中 FlyDSL 保留 9 个、本内核新增 6 个，主要是 DeepSeek V4.1 张量并行 4 的注意力形状和部分 MiniMax-M3 张量并行 8 形状。需设 VLLM_ROCM_USE_AITER=1，指定 --linear-backend aiter 时会接管全部 MXFP8 形状，未调优的走默认分块、比 DotScaled 更慢（#64089）。\n- Zen 的 W8A8 动态量化内核此前把逐通道权重缩放因子存成 bf16，而 ZenDNN 动态量化产出的是 fp32，每次调用都要再转一次类型；本次改为直接存 fp32，与 INT8 MoE 路径保持一致，并在 Turin 上用 gemma-4-12B-it-w8a8 给出 GSM8K 5-shot 精度对照（#68918）。\n",
+    "sig-ci": "2 条，一条锁版本、一条放宽比对。\n- ROCm 的 vllm-openai 镜像固定安装 amd-kernels 的 12 月 1 日构建版本。此前几个走 gfx950 amd_kernels 路由的开放 PR 各自携带不同提交的 Dockerfile 锁定，现改为由镜像统一提供；torch、AITER、FlyDSL 版本不动，主干上还没有代码导入该包，因此合入后行为无变化（#70981）。\n- 异步调度精度测试拿同卡 BF16 精度的 Hugging Face 参考与 vLLM 输出按固定阈值比对，但参考本身也有舍入误差：个别条件很差的位置上 BF16 参考与 FP32 结果偏差超出阈值，导致主干偶发失败。本次保持被测内核不变，被 BF16 参考拒绝的请求再用 FP32 参考复核一次，凡只靠 FP32 通过的请求都会打印出来；相比此前用 VLLM_BATCH_INVARIANT 换掉 ROCm 默认内核的绕法，这次只放宽比对、不动被测对象（#70456）。\n",
+    "sig-omni": "1 条，接口错误码收敛。\n- image_url、video_url、audio_url 的主机解析不到或连不上时，此前重试耗尽后返回 HTTP 500，与真正的服务端错误混在一起。本次把域名解析失败、连接错误、超时以及媒体源返回 5xx 统一改为 422，与媒体源 4xx 已有的状态一致；重试次数仍由 VLLM_MEDIA_FETCH_MAX_RETRIES 控制，错误文案是通用描述、不回显解析出的地址和异常文本以避免泄露内部网络细节，EMFILE 与 ENOMEM 这类本地资源耗尽仍返回 500，408 与 429 行为不变（#63916）。\n"
+  },
+  "commits": [
+    {
+      "sha": "1da077fd14d47ca4e82d2329d22891b9c8a24ffc",
+      "comment": "之前 ECCPUConnector 继承基类的空 take_events，编码器缓存事件的订阅方只能看到调度器 GPU 侧缓存，CPU 层状态完全不可见。本 PR 把 CPU 层接入 #67030 引入的事件流：条目真正就绪后发布 medium 为 CPU 的 ECStored，先进先出淘汰时发布 ECRemoved。异步调度下，事件要等 worker 完成写入并上报后才记录，数据未落进区域就不会预告。因 NIXL 读取失败或重试而在就绪前被丢弃的条目不发任何事件。需通过 --ec-events-config 显式开启 enable_ec_cache_events。",
+      "sig": "sig-large-scale-serving",
+      "sig_reason": "主旨是编码器缓存 CPU 层的事件发布，属 KV/编码器缓存卸载范畴。",
+      "tags": [
+        "feature",
+        "low-risk",
+        "encoder-cache",
+        "ec-connector",
+        "cpu-tier"
+      ],
+      "pr_number": 70932
+    },
+    {
+      "sha": "9db909cc8352ab62315914ec29d86b69bb016847",
+      "comment": "在 ROCm 的 vllm-openai 镜像里固定安装 amd-kernels v20261201.00+f59db57。此前几个走 gfx950 amd_kernels 路由的开放 PR 各自携带不同提交的 Dockerfile 锁定，现改为由镜像统一提供。torch、AITER、FlyDSL 版本不动，main 上还没有代码导入该包，因此合入后行为无变化。",
+      "sig": "sig-ci",
+      "sig_reason": "只改 ROCm 构建镜像的依赖安装，属构建配置。",
+      "tags": [
+        "dependency-bump",
+        "low-risk",
+        "rocm",
+        "docker-image",
+        "amd-kernels"
+      ],
+      "pr_number": 70981
+    },
+    {
+      "sha": "ad1b88ff18cbc13eb86d7468cb77b5a48d3112ec",
+      "comment": "GLM-5.3-Flash 在 Hopper 上的张量并行 decode 路径此前只融合了目标 all-reduce 加 mHC 加 RMSNorm 这一层边界（#69001）。本 PR 把融合扩展到周边各阶段：router 调起 Triton 专家后，top-k finalize、共享专家相加、张量并行 all-reduce、mHC 与 RMSNorm 合成一步；KDA 核心改为融合 CuTe 内核，涵盖 conv、F_B 投影、递推与门控 RMSNorm；稀疏 MLA 把 W_UK 投影与 KV 缓存写入融合后交给 FlashInfer SM90。改动后对符合条件的 Hopper 张量并行 4 部署默认开启 latency_specialized，端到端吞吐提升 11.8%~12.0%，并补齐六个 specialized decode 单测。",
+      "sig": "sig-model-performance",
+      "sig_reason": "主旨是 decode 阶段注意力与 GEMM 融合内核的端到端提速。",
+      "tags": [
+        "performance",
+        "medium-risk",
+        "hopper",
+        "specialized-decode",
+        "kernel-fusion",
+        "glm"
+      ],
+      "pr_number": 70003
+    },
+    {
+      "sha": "24e6c762001615ae2f48512cdaf56869c166aab7",
+      "comment": "此前 image_url、video_url、audio_url 的主机解析不到或连不上时，接口在重试耗尽后返回 HTTP 500，与真正的服务端错误混在一起。本 PR 把域名解析失败、连接错误、超时以及媒体源返回 5xx 统一改为返回 422，与媒体源 4xx 已有的状态一致；重试次数仍由 VLLM_MEDIA_FETCH_MAX_RETRIES 控制。错误文案是通用描述，不回显解析出的地址和异常文本，避免泄露内部网络细节。EMFILE、ENOMEM 这类本地资源耗尽仍返回 500，408 与 429 行为不变。",
+      "sig": "sig-omni",
+      "sig_reason": "主旨是多模态媒体拉取失败的错误语义修正，属多模态输入范畴。",
+      "tags": [
+        "bugfix",
+        "low-risk",
+        "multimodal",
+        "media-fetch",
+        "http-error"
+      ],
+      "pr_number": 63916
+    },
+    {
+      "sha": "27e73326be8aa7790bafbf3cd03098abc9d527fb",
+      "comment": "异步调度精度测试拿同卡 BF16 精度的 Hugging Face 参考与 vLLM 输出按固定阈值比对，但参考本身也有舍入误差：个别条件很差的位置上 BF16 参考与 FP32 结果偏差超出阈值，导致 main 偶发失败。本 PR 保持被测内核不变，被 BF16 参考拒绝的请求再用 FP32 参考复核一次，凡只靠 FP32 通过的请求都会打印出来。相比此前 #68493 用 VLLM_BATCH_INVARIANT 换掉 ROCm 默认内核的绕法，这次只放宽比对、不动被测对象。",
+      "sig": "sig-ci",
+      "sig_reason": "改动全在测试精度比对工具，解决 ROCm CI 偶发失败。",
+      "tags": [
+        "test",
+        "low-risk",
+        "rocm",
+        "accuracy-test",
+        "async-scheduling"
+      ],
+      "pr_number": 70456
+    },
+    {
+      "sha": "4a85bfb13860c52a3c94c4221a6794d22eef0681",
+      "comment": "本 PR 为 XPU 的 NIXL KV 缓存传输启用 UCX Level Zero 进程间通信（ze_ipc）。Dockerfile.xpu 改为从固定提交构建 UCX，因为 ze_ipc 支持还未进入任何正式发行版，后续要换回稳定版本。测试侧修掉分离式 prefill/decode 精度脚本里按实例设置 ZE_AFFINITY_MASK 的老做法：那样 decode 进程看不到 prefill 的卡，Level Zero 驱动虽接受 IPC 句柄但访问内存会失败。现在基线、prefill、decode 共用同一掩码，各实例改用 --device-ids 选卡。",
+      "sig": "sig-large-scale-serving",
+      "sig_reason": "主旨是 NIXL KV 连接器在 XPU 上的跨实例传输能力。",
+      "tags": [
+        "feature",
+        "medium-risk",
+        "xpu",
+        "nixl",
+        "kv-transfer",
+        "ucx"
+      ],
+      "pr_number": 60025
+    },
+    {
+      "sha": "760b17929490a339d05de5bbe52311d22c419875",
+      "comment": "在 recipe 里把 GPT-OSS-120B 的 AMD Quark 量化变体 amd_fp8 限制到 MI355X，从 Intel Arc Pro B60 和 B70 排除。每周 XPU 验证发现 Arc 卡上该变体因 XPU 后端不支持 Quark 量化而在服务启动时报错。改动复用变级已有的 supported_hardware 机制，不动 schema 和运行时，默认 OpenAI 配置保持不变。",
+      "sig": "other",
+      "sig_reason": "只改 recipes 下的 yaml 硬件声明，不触及任何后端代码。",
+      "tags": [
+        "chore",
+        "low-risk",
+        "recipe",
+        "xpu",
+        "quark"
+      ],
+      "pr_number": 70982
+    },
+    {
+      "sha": "683e390ccc35d53b5b6f96f8ed7fd6bb394e4fe4",
+      "comment": "当张量并行度大于 KV 头数时，分组查询注意力（GQA）缓存会在各 rank 上复制，而 canonical 分层存储此前按物理 rank 计数来定容量，导致无法跨张量并行大小持久化和复用。本 PR 改为只统计唯一的 KV 头副本，worker 的 mmap 填充也限制在去重后的行内。默认 CPU 卸载、非 canonical 布局与现有多头潜在注意力（MLA）复制语义都保持不变。这是在 macOS CPU 上跑出的修复，五个测试套件 241 通过、13 跳过，后续 #62162 在其上启用 chunked-local canonical 卸载。",
+      "sig": "sig-large-scale-serving",
+      "sig_reason": "修复 KV 缓存卸载 canonical 存储的容量计算，属缓存卸载范畴。",
+      "tags": [
+        "bugfix",
+        "medium-risk",
+        "kv-offload",
+        "gqa",
+        "canonical-tiering"
+      ],
+      "pr_number": 62160
+    },
+    {
+      "sha": "d98eaeac8a03e3e65c104a96ac6f4c74bfddc8bc",
+      "comment": "Ergo recipe 的镜像从 inferactinc 开发标签换成官方 vllm/vllm-openai:amazon-fmr-ergo，指南里不再区分 x86_64 与 arm64 两个开发标签。官方镜像是多架构的，携带的构建提交和 DeepGEMM 来源与 #71113 验证过的 day-0 镜像一致，因此原验证结论可直接沿用。",
+      "sig": "other",
+      "sig_reason": "只改 recipe yaml 的镜像指向，无代码变更。",
+      "tags": [
+        "chore",
+        "low-risk",
+        "recipe",
+        "docker-image",
+        "ergo"
+      ],
+      "pr_number": 71118
+    },
+    {
+      "sha": "6b013f57739fd3d7d3d009921b5391b27825cc49",
+      "comment": "VLLM_KV_CACHE_LAYOUT=LHBNC 且 extensible KV 缓存开启时，OffloadingConnector 从 CPU 层重载块后会静默返回错误文本。原因是 LHBNC 把 head 维放在块维之外，块只在单个 head 内连续：块步长为 N*C 字节而整页为 H*N*C 字节，register_kv_caches 误按打包缓存处理，每块只复制了一层一个 head 的数据。本 PR 在块步长小于页长时按每个 head 注册一个张量，其余布局仍按层注册、行为不变，修复 #60004。",
+      "sig": "sig-large-scale-serving",
+      "sig_reason": "修复 KV 卸载连接器对特定缓存布局的注册，属 KV 缓存卸载。",
+      "tags": [
+        "bugfix",
+        "medium-risk",
+        "kv-offload",
+        "kv-cache-layout",
+        "lhbnc"
+      ],
+      "pr_number": 69883
+    },
+    {
+      "sha": "94aad7755bf2720eb24671a34c6d714a4dd4733f",
+      "comment": "本 PR 落地 #69888 的第二个工作项：CPU 层现在会把 ReqContext.kv_hints 里的 cpu.retain 与 cpu.release 提示当作尽力而为的保留租约来执行，TieringOffloadingManager 负责把租约需要的钩子转发给 CPU 主层。带 retain 的请求结束时其驻留块被标记保留，LRU 和 ARC 先淘汰未保留的块，实在没有别的才淘汰保留块。release 在新请求到来时清除租约及仍在运行请求上挂起的保留；租约同时按调度结束时刻起算 TTL 过期，淘汰和重写前惰性检查，空闲引擎无需后台任务。租约期内被淘汰又重写的键会再次保留，未知或格式非法的动作直接忽略。",
+      "sig": "sig-large-scale-serving",
+      "sig_reason": "主旨是 KV 缓存 CPU 层的保留租约与淘汰策略，属缓存卸载。",
+      "tags": [
+        "feature",
+        "medium-risk",
+        "kv-offload",
+        "cpu-tier",
+        "eviction"
+      ],
+      "pr_number": 70151
+    },
+    {
+      "sha": "ce4d37577d4deb4189116070acb3921d0947298a",
+      "comment": "为滑动窗口注意力补 CPU 侧 canonical 字节往返测试：在一个张量并行大小下写 canonical 页，再用另一大小重建各读取 rank 的 KV 字节，覆盖张量并行 1 到 2 与 2 到 1 两个方向，以及仅滑动窗口和全注意力混合两种缓存组。每层与不经过 canonical 映射和拷贝构造的独立确定性参考比对。四个用例标记 cpu_test，直接进入现有 Buildkite CPU 单测选择。这是 #61886 分配的滑动窗口测试切片。",
+      "sig": "sig-large-scale-serving",
+      "sig_reason": "纯测试但对象是 KV 卸载 canonical 映射，按主旨归缓存卸载。",
+      "tags": [
+        "test",
+        "low-risk",
+        "kv-offload",
+        "canonical-tiering",
+        "sliding-window"
+      ],
+      "pr_number": 62861
+    },
+    {
+      "sha": "afc14fbc98534e6d2580fb9b14345ff103c893de",
+      "comment": "重构 GitHub PR 模板为 Motivation、Modifications、Result 加可选 Details 四段，要求前三段简明自洽，评审清单同步更新。动机是目前大量由 agent 撰写的 PR 描述难以提取关键信息，每天新增 PR 的评审成本高。模板参考了 netty 项目的做法。",
+      "sig": "other",
+      "sig_reason": "只改 PR 模板与评审清单，属仓库治理文档。",
+      "tags": [
+        "docs",
+        "low-risk",
+        "governance",
+        "pr-template"
+      ],
+      "pr_number": 70884
+    },
+    {
+      "sha": "42e38d2eea6cddab3f36ac764851fb3cebaa4125",
+      "comment": "为 Amazon-FMR 的 Ergo（总参数 1.1T、激活 55B 的 MoE 模型，配 DSpark 投机解码草稿模型）新增 recipe。变体有默认的 MXFP4 专家量化、MXFP8 与加载时量化专家的 bf16 三种；预设覆盖 8 卡 B300 单机、两或四个 GB300 与 GB200 托盘、8 卡 H200 单机。Blackwell 预设让 MoE 走 DeepGEMM MegaMoE，全局注意力与草稿层配 FP8 KV 缓存，并启用平衡 decode、批分片采样和 prefill GEMM 加集合通信融合；H200 用 Marlin 专家内核。所有预设都开 DSpark（8 个草稿 token、概率化起草）。模型支持本身在另一个 PR，发布前 recipe 从 Ergo day-0 镜像起服务。",
+      "sig": "other",
+      "sig_reason": "只新增 recipes 目录下的 yaml，不改运行时代码。",
+      "tags": [
+        "feature",
+        "low-risk",
+        "recipe",
+        "moe",
+        "ergo"
+      ],
+      "pr_number": 71113
+    },
+    {
+      "sha": "e232e99f9c360e34d6384b82a6d4c1f10464bc46",
+      "comment": "Claude Code 只要在工作目录或上层看到 CLAUDE.md 就跳过 AGENTS.md，贡献者自己的文件会悄悄丢掉全部指引。本 PR 给每个 AGENTS.md 配一个只含导入 AGENTS.md 一行的同名 CLAUDE.md 存根；pre-commit 检查从禁止 CLAUDE.md 改为要求这种存根，并拒绝 AGENTS.md 旁边任何非存根的 CLAUDE.md，相关测试同步更新。markdownlint 跳过存根，CLAUDE.local.md 进 gitignore，编辑指引文档补充说明。作者注明这相当于部分回滚先前的做法，且尚未处理 .gemini。",
+      "sig": "other",
+      "sig_reason": "主旨是 agent 指引文件与仓库治理，顺带调整 pre-commit 校验。",
+      "tags": [
+        "chore",
+        "low-risk",
+        "governance",
+        "agent-instructions",
+        "pre-commit"
+      ],
+      "pr_number": 70869
+    },
+    {
+      "sha": "d6a39d197c6a127dff50cd04087513e99c27d136",
+      "comment": "为 gfx950（CDNA4）新增 AiterTritonMxfp8LinearKernel，即调用 AITER Triton gemm_afp8wfp8 的 MXFP8（OCP MX 格式，1x32 E8M0 缩放因子）稠密线性后端。它排在 #65479 的 FlyDSL 内核之后，只认领 AITER 提供调优 Triton 配置的（N,K）形状，其余形状原样落到 RocmDotScaledMxfp8LinearKernel。15 个调优形状中 FlyDSL 保留 9 个，本内核新增 6 个，主要是 DeepSeek V4.1 张量并行 4 的注意力形状和部分 MiniMax-M3 张量并行 8 形状。需设 VLLM_ROCM_USE_AITER=1；指定 --linear-backend aiter 时会接管全部 MXFP8 形状，未调优的走默认分块、比 DotScaled 更慢。它也接受预量化激活，MiniMax-M3 保留融合的 norm-quant 算子。",
+      "sig": "sig-quantization",
+      "sig_reason": "主旨是新增 MXFP8 量化线性内核及其形状分发规则。",
+      "tags": [
+        "feature",
+        "medium-risk",
+        "mxfp8",
+        "rocm",
+        "aiter",
+        "linear-kernel"
+      ],
+      "pr_number": 64089
+    },
+    {
+      "sha": "6a4ef681ee6b6c59395bafe4fe4fedcfbac8bee6",
+      "comment": "在 gfx950 配 AITER 时，把 Kimi-K3 专家选择（MoE）前端的三个 BF16 矩阵乘——路由 [896,7168]、路由潜在降维 [3584,7168]、共享专家 gate_up [1536,7168]——合并成一个 [6016,7168] 的大矩阵乘。加载后一次性拼接权重，原始三个权重变成该缓冲区的视图；对 257 到 4096 token 的步长，用一次 FP32 torch.mm 加 AITER 已有的 moe_situ_epilogue 收尾，epilogue 负责拆分输出并对共享专家做 SiTU 乘，三次矩阵乘加一次激活变成一次矩阵乘加一个收尾。",
+      "sig": "sig-model-performance",
+      "sig_reason": "主旨是 decode 前端 GEMM 合并的纯性能改动，落点在内核侧。",
+      "tags": [
+        "performance",
+        "medium-risk",
+        "rocm",
+        "moe",
+        "gemm-fusion",
+        "kimi-k3"
+      ],
+      "pr_number": 66736
+    },
+    {
+      "sha": "02e6ff8bfcc50cb6cb98497a195897eb183b7e78",
+      "comment": "Zen 的 W8A8 动态量化内核此前把逐通道权重缩放因子存成 bf16，而 ZenDNN 动态量化产出的是 fp32，于是每次调用都要再转一次类型。本 PR 改为直接存 fp32，与 #59434 的 INT8 MoE 路径保持一致。新增测试检查 (N,) 和 (N,1) 两种形状的 fp32 与 bf16 输入都存成连续的 fp32 (N,)。在 Turin 上用 gemma-4-12B-it-w8a8 以 1024 进 1024 出的配置给出 GSM8K 5-shot 精度对照，测试文件已在现有 CPU-Kernel Tests 任务中，无需改流水线。",
+      "sig": "sig-quantization",
+      "sig_reason": "改动是量化内核的权重缩放因子存储精度，属量化格式与内核。",
+      "tags": [
+        "performance",
+        "low-risk",
+        "w8a8",
+        "zentorch",
+        "cpu",
+        "scale-dtype"
+      ],
+      "pr_number": 68918
+    },
+    {
+      "sha": "7aef521c6588ed5ce7684f294ec1ab4f35592632",
+      "comment": "重构并精简 AGENTS.md，聚焦最重要的设计原则，把机械性规则拆到单独的引用文件按需加载。作者针对评审中反复出现的 agent 常见错误强调：避免外挂式修补、追求最大简单性、永远先找根因而非掩盖症状；同时加入对代码库长期所有权的要求，顺带修正引用的 Python 版本并移除旧 model runner（MRV1）的痕迹。贡献者文档、agent 工作流与设计文档一并调整。",
+      "sig": "other",
+      "sig_reason": "只改 agent 指引与贡献文档，属仓库治理内容。",
+      "tags": [
+        "docs",
+        "low-risk",
+        "governance",
+        "agent-instructions"
+      ],
+      "pr_number": 70868
+    }
+  ]
+}
