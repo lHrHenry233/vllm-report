@@ -1,0 +1,517 @@
+{
+  "date": "2026-12-05",
+  "repo": "vllm-project/vllm",
+  "generated_at": "2026-12-05T13:49:17+08:00",
+  "daily_summary": "## 今日概览\n34 条（抓于当日下午，全天仍在进行）。三条主线。一是 Qwen4 系列落地：新增 Qwen4 MoE 支持，一次改动 5437 行、95 个文件，并在 QSA 层给出 NVFP4 的 KV 缓存路线（#71659）；配套的三处修复说明这条新路径刚上主干——SM89 之前的 GPU 显式把索引缓存设成 FP8 时，引擎加载完权重才死在 Triton 编译错误上，现在改为启动阶段直接拒绝（#71748）；多 token 预测草稿头自建 lm_head 时漏传量化配置，遇到把 lm_head 也量化成通道级 FP8 W8A8 的检查点会起不来（#71999）；SM121 补齐 Qwen4-35B-A3B 的单卡与双卡 skinny GEMM 计划，覆盖 40 层门控 delta 网络投影、共享专家、路由器与词表 248320 的输出头等留在 BF16 的层（#71974）。二是量化内核的平台正确性：AITER 升到 v0.1.30.post2，因为这个标签额外把 FlyDSL 推到 0.5.3，单用 v0.1.30 会锁在 0.5.1、直接破坏 MiniMax M3 专用 decode 与 DeepSeek-V4.1 单内核 decode 的数值（#69442）；AITER Triton 的 MXFP4 专家在专家并行下此前按全局专家号索引本机权重，索引其实是错的（#63800）；SM12x 上 b12x 后端的 NVFP4 线性层过去在第一次看到新行数分桶时才准备 plan，而这个动作可能发生在 CUDA 图捕获之后（#64766）。三是数据并行与容量标定：新增默认关闭的按成本跨数据并行挂起 prefill 的开关，判据是一个在线拟合的非负三参数步成本模型（#66927）；可扩展 KV 缓存的标定 warmup 只跑几条长 prompt，漏掉按序列保存状态的内核，一步里塞很多短 prompt 时会顶到显存上限（#69927）。\n\n## 今日重点\n\n### NVIDIA\n- **Qwen4 与内核选路**：除概览三笔外，SM120 上的 Qwen4Exp 开始用已有的 CuTe-DSL 小 M 上投影加门控混合单内核——该层每步要跑 2 乘 40 次（Qwen4-35B-A3B）或 2 乘 48 次（Qwen3.8-Flash-Next），而此前小 M 内核的支持性判断没覆盖到 SM120（#71783）。融合 topk 门控内核过去只覆盖有限的专家数（128 以内的 2 的幂、192、256、320、384、448、512、576），其余专家数与行填充后的输入都退回两个非融合内核，本次扩到 512 以内任意专家数（#68801）。SM90 配 FP8 KV 缓存时，滑动窗口层走 FA3、全注意力层走 FA4 的非原生路径，两套内核行为不一致，本次在后端选择阶段就把 FA3 升级到 FA4 原生 FP8，条件是一组头维度且未启用 softcap（#63139）。\n- **加载与规格**：NVIDIA 机密计算模式下 NVFP4 模型加载失败，根因是给 Tensor.cuda 打的补丁在回退到原始实现时把 memory_format 按位置传参、而原生接口只接受关键字（#69945）。b12x 后端的 NVFP4 权重-only 线性层改为在加载期就把各行数分桶的 plan 准备好，避免 CUDA 图捕获后才准备导致首个请求失败（#64766）。Gemma4 的多 token 预测草稿层过去在草稿模型建好之后才设置 KV 共享目标，导致注意力层按新值决定要不要写 KV、而它的实现仍拿着构造时的空值，本次改到构造期（#71205）。HY4 Flash 的 DFly 草稿此前用不上自适应验证：它直接拒绝该选项、采样路径绕开共用的接受率估计器、且 NVIDIA 的滑窗元数据构造器要求所有 decode 长度一致，本次三处一起接上（#71287）。\n\n### AMD / ROCm\n- **量化的索引与数值**：专家并行下 AITER Triton 的 MXFP4 混合专家此前按全局专家路由、用全局 id 索引本机权重，W4A4 路径虽声称接受专家并行但索引是错的；本次改成只在本机专家上跑，与 ROCm/ATOM 的做法一致（#63800）。AITER 版本升级带来的 FlyDSL 约束见概览（#69442）。\n- **在线量化与单内核 decode**：Muse Spark 的 Quark MXFP4 检查点里稠密解码层仍是 BF16（含融合的 QKV 加输出门控投影、专家前后的池化与反池化），低并发时它们在 decode 步占掉很大一块时间，本次让标准在线量化配置在 gfx950 上把它们转成 FP8 W8A8（#67381）。MiniMax-M3 的整层单内核 decode 此前只接受 FP8 的 KV 缓存，遇到 AMD 在其 recipe 里默认使用的 NVFP4 就直接放弃融合并在日志里写单内核关闭，低并发部署只能在单内核与多出 1.7 倍的 KV 容量之间二选一，本次让它也跑在 NVFP4 的 K/V 与索引缓存上（#69734）。\n- **评测覆盖**：AMD 的 CI 此前只对 gfx942 与 gfx950 跑 GPQA 精度评测，本次把 RDNA 级的 gfx1151（Strix Halo）与 gfx1201（Radeon AI PRO R9700）加进构建矩阵（#71689）；MXFP4 空激活的在线量化用例改到 AITER Triton 后端上跑，此前该用例在 ROCm 上一直失败（#71892）。\n\n### 跨平台 / 引擎通用\n- **并行与容量**：数据并行注意力叠加专家并行的 MoE 部署里，各秩的 prefill 进度不齐会抬高整步开销，此前已有多篇处理同一问题；本次新增默认关闭的开关，开启后每一步所有数据并行秩一起挂起或放行 prefill，判据是线上拟合的非负三参数步成本模型（常数项加批内 token 项等）（#66927）。前端此前要等数据并行协调员拿到绑定的地址才启动引擎，而引擎其实在自己的启动握手里就会收到这些地址，本次改为先拉起协调员和本地多进程引擎再等地址，等待阶段异常时会关掉已启动的引擎并原样抛出（#71341）。Kimi K3 的模型级序列并行此前只要流水线并行大于 1 就被关掉，导致生产用的张量并行 8、流水线并行 2、专家并行 8 拓扑跑不上 DeepGEMM 的 MegaMoE 路径，本次让两者共存（#54347）。可扩展 KV 缓存的容量标定补一个「一步很多短 prompt」的测量步，把 token 预算摊到每个请求槽位上，逼出按序列分配的空间（#69927）。\n- **强化学习与权重热更新**：休眠时不再把 CUDA 图池整份拷进锁页主存——捕获结束后池子里只剩每轮回放都会先写后读的临时数据（激活、内核工作区、索引器打分缓冲、MoE 临时空间），本次改为直接释放（#59909）。MegaMoE 的 NVFP4 权重此前块级缩放因子的加载依赖宿主端状态和加载顺序、多个 scale 要在加载过程中合并，共享加载计划无法重放；本次让每个 scale 单独落进自己的检查点张量、加载完再合并（#65254）。\n- **接口与协议**：Anthropic 兼容接口的 token 计数会渲染多模态 prompt 但从不发给引擎，此前渲染用的是生成侧的发送缓存，于是数一次 token 就让发送端认为图片已经交付、而引擎其实没收到，随后同一张图的首次生成会出问题；本次给它独立的缓存作用域（#71234）。给 Kimi-K3.1-Pro 传中等推理强度原本返回 500——渲染器对所有该类检查点放行这个取值，而模型自带的编码器只接受另两档，本次改为 400（#69623）；同一模型在约 100 万 token 的超长提示下有时会跳过预填的思考通道直接写回复，解析器只认思考通道的关闭标记，整段回复因此被当成思考内容，本次按回复返回（#65169）。服务退出信号后引擎还在排空在途请求，但实时语音路由仍接受新的 WebSocket 会话并回 session.created，客户端以为连上却拿不到结果，本次在关闭期拒绝新会话（#67139）。聊天模板相关的六类服务端配置此前逐个参数透传进入口层、默认值合并散在各处，本次打包成配置对象并下沉到渲染器（#70979）。\n- **打包与测试**：两处 wheel 内容遗漏都会造成运行期才暴露的崩溃——没带 NUMA 包装脚本时，在无 .git 的源码树里构建的 wheel 启动引擎核心会以退出码 255 失败（#65756）；CPU 的 wheel 里有三份按指令集区分的 C 扩展变体、运行时按宿主机挑一个，但预编译产物提取清单只列了主变体（#54478）。LoRA 测试在推理成功后于清理阶段报错，是因为 fork 继承了更早用例的 CUDA 缓存分配，本次改用 spawn 起子进程（#71890）。自建基准与评测工具链九篇之首交付执行契约与插件/启动器接口，本批不含执行逻辑（#69645）。\n- **recipe**：Qwen4-35B-A3B 补 DGX Spark 条目——套用 Blackwell 设置后配 NVFP4 KV 缓存的服务在一分钟内退出，报 SM12x 上该配置需要专用内核源码（#71760）。\n\n## 需要关注\n- 跨数据并行挂起 prefill 的开关默认关闭，开启后每步的 prefill 放行由成本模型决定，队列行为与首 token 时延分布都会变（#66927）。\n- Kimi K3 让序列并行与流水线并行共存后，张量并行 8、流水线并行 2、专家并行 8 这类生产拓扑会切到 DeepGEMM 的 MegaMoE 路径，需要重跑精度与吞吐基线（#54347）。\n- 休眠改为直接释放 CUDA 图池（#59909），唤醒时要重新捕获，唤醒时延会比拷回主存的旧做法长，但省掉锁页主存占用。\n- 两处 wheel 内容遗漏修好后（#65756、#54478），从源码归档构建的 CPU 与 NUMA 相关部署行为会变；AITER 升级同时改变 FlyDSL 版本，MiniMax M3 与 DeepSeek-V4.1 的数值路径要以新版本为准（#69442）。\n- 当日仍在进行，晚间合入的部分留到下一轮补。\n",
+  "sig_summaries": {
+    "sig-core": "7 条，新增 Qwen4 MoE 是分量最大的一笔，其余集中在协议层与关闭期行为。\n- **模型与配置**：新增 Qwen4 MoE 支持，一次改动 5437 行、95 个文件，在既有 Qwen4Exp 实现之上加条件生成类与架构别名，KV 缓存给 QSA 层开出 NVFP4 路线（用 --kv-cache-dtype nvfp4）（#71659）。机密计算模式下 NVFP4 模型加载失败，根因是给 Tensor.cuda 打的补丁在回退到原始实现时把 memory_format 按位置传参、而原生接口只接受关键字，于是启动报类型错误（#69945）。\n- **协议层**：Anthropic 兼容接口的 token 计数会渲染多模态 prompt 但从不发给引擎，此前渲染用的是生成侧的发送缓存，数一次 token 就让发送端认为图片已交付、而引擎其实没收到，随后同一张图的首次生成会出问题；本次给它独立的缓存作用域（#71234）。给 Kimi-K3.1-Pro 传中等推理强度原本返回 500——渲染器对所有该类检查点放行这一档，而模型自带的编码器只接受另两档；本次改为 400（#69623）。同一模型在约 100 万 token 的超长提示下有时会跳过提示里预填的思考通道、直接写回复并用 response 与 message 的关闭标记收尾，全程不出现思考通道的关闭标记，而解析器只认那个标记、于是整段回复被当成思考内容；本次按回复返回（#65169）。服务收到退出信号后引擎核心还在排空在途请求，但实时语音路由仍接受新的 WebSocket 会话并回 session.created，客户端以为连上却拿不到结果；本次在关闭期拒绝新会话（#67139）。聊天模板相关的六类服务端配置（模板本身、内容格式、默认参数、是否信任请求自带模板、推理强度映射、工具字典）此前逐个参数透传进入口层、默认值合并散在各处，本次打包成配置对象并下沉到渲染器（#70979）。\n",
+    "sig-model-performance": "5 条，SM120/SM121 的 Qwen4Exp 内核选路与 FA4 原生 FP8。\n- **Qwen4Exp（NVIDIA）**：Qwen4-35B-A3B 的 FP8 检查点把 40 层的门控 delta 网络与 QSA 投影、共享专家、路由器、超连接投影、PLE 的 kv_proj、草稿层全连接以及词表 248320 的输出头留在 BF16，这些 skinny 形状在 cuBLAS 上拿不到好内核，本次为 SM121 补单卡与双卡的计划（#71974）；SM120 也开始使用已有的 CuTe-DSL 小 M 上投影加门控混合单内核——该层每步要跑 2 乘 40 次（Qwen4-35B-A3B）或 2 乘 48 次（Qwen3.8-Flash-Next），此前该内核的支持性判断没覆盖 SM120（#71783）。\n- **注意力与门控**：SM90 配 FP8 KV 缓存时，滑动窗口层交给 FA3、全注意力层交给 FA4 的非原生路径，两套内核行为不一致；本次在后端选择阶段就把 FA3 升级到 FA4 原生 FP8，条件是 KV 为 FP8 E4M3、头维度落在 64/96/128/192/256、V 头维度与 Q 相同、未启用 softcap 等（#63139）。融合的 topk 门控内核过去只覆盖有限的专家数（128 以内的 2 的幂、192、256、320、384、448、512、576），其余专家数以及行填充后的输入都退回两个非融合内核，本次扩到 512 以内任意专家数（#68801）。\n- **AMD / ROCm**：MiniMax-M3 的整层单内核 decode 此前只接受 FP8 的 KV 缓存，遇到 AMD 在其 recipe 里默认使用的 NVFP4 就直接放弃融合、日志写单内核关闭，低并发部署只能在单内核与多出 1.7 倍的 KV 容量之间二选一；本次让它也跑在 NVFP4 的 K/V 与索引缓存上（#69734）。\n",
+    "sig-large-scale-serving": "5 条，数据并行的排队与容量标定、跨并行度的序列并行。\n- **数据并行**：前端此前要等数据并行协调员拿到绑定的地址才启动引擎，而引擎其实在自己的启动握手里就会收到这些地址，两边本可并行；本次改为先拉起协调员和本地多进程引擎再等地址，IPC 路径与动态分配的 TCP 端口都适用，Ray 仍保持先等再启动，等待阶段异常时会关掉已启动的引擎并原样抛出（#71341）。数据并行注意力叠加专家并行的 MoE 部署里，各秩的 prefill 进度不齐会抬高整步开销；本次新增默认关闭的开关，开启后每一步所有秩一起挂起或放行 prefill，判据是线上拟合的非负三参数步成本模型（常数项加批内 token 项等）（#66927）。\n- **容量与并行组合**：可扩展 KV 缓存的容量标定 warmup 此前只跑几条长 prompt，漏掉那些按序列保存状态的内核（例如门控 delta 网络的分块 prefill），一步里塞进许多短 prompt 时会顶到显存上限触发 OOM；本次补一个标定步，把 token 预算摊到每个请求槽位上把这类分配逼出来，验证在 MI355X 上通过（#69927）。Kimi K3 的模型级序列并行此前只要流水线并行大于 1 就被关掉，导致生产用的张量并行 8、流水线并行 2、专家并行 8 拓扑跑不上 DeepGEMM 的 MegaMoE 路径；本次让两者共存，只在混合专家后端为 MegaMoE、专家并行开启且张量并行大于 1 时选中，非该后端行为保持不变（#54347）。FlashInfer 的混合专家适配器过去靠读私有属性把打包后的专家权重交给负载均衡使用，本次改用官方公开的 getter，并对三个旧版本保留原路径（#71431）。\n",
+    "sig-quantization": "5 条，索引缓存的能力边界与三处内核正确性。\n- **AMD / ROCm**：AITER 从 v0.1.29 升到 v0.1.30.post2，关键在于该标签额外把 FlyDSL 推到 0.5.3——单用 v0.1.30 会锁在 0.5.1，直接破坏 MiniMax M3 专用 decode 与 DeepSeek-V4.1 单内核 decode 的数值（#69442）。专家并行下 AITER Triton 的 MXFP4 混合专家此前按全局专家号索引本机权重，W4A4 路径虽声称接受专家并行但索引是错的，本次改为只在本机专家上跑、把 top-k 结果直接喂给本机排序路由（#63800）。Muse Spark 的 Quark MXFP4 检查点里稠密解码层仍是 BF16（含融合的 QKV 加输出门控投影、专家前后的池化与反池化），低并发时它们在 decode 步占掉很大一块时间，本次让标准在线量化配置在 gfx950 上把它们转成 FP8 W8A8（#67381）。\n- **NVIDIA**：b12x 后端的 NVFP4 权重-only 线性层过去在第一次看到新的行数分桶时才现场准备计划，而这个动作可能发生在 CUDA 图捕获之后，导致某些 Nemotron 检查点能加载、能捕获却在首个请求失败，本次改为加载期就把各行数分桶的计划准备好（#64766）。SM89 之前的 GPU（A100 是 SM80、RTX 30 系与 A 系列是 SM86）上把 Qwen4Exp 的索引缓存显式设成 FP8 时，引擎加载完权重才死在 Triton 编译错误上，本次在启动阶段就拒绝该组合（#71748）。\n",
+    "sig-spec-decode": "3 条，草稿头的量化配置、自适应验证与 KV 共享时机。\n- Qwen4Exp 的目标模型给输出头传了量化配置，但多 token 预测草稿头自建 lm_head 时漏了这个参数；遇到把输出头也量化的检查点（通道级 FP8 W8A8），目标头能正常加载、草稿头却因参数为空而失败（#71999）。\n- HY4 Flash 的 DFly 草稿此前用不上自适应验证，原因有三：它直接拒绝该选项、采样路径绕开共用的接受率估计器、NVIDIA 的滑动窗口元数据构造器要求所有 decode 长度一致；本次新增模型级能力标志并对该模型打开，把隐藏状态与接受率估计接到共用实现上（#71287）。\n- Gemma4 的草稿层过去在草稿模型建好之后才设置 KV 共享目标，结果注意力层按新值决定要不要写 KV、而它的实现仍拿着构造时的空值、共享目标校验通不过，本次改到构造期（#71205）。\n",
+    "sig-rl": "2 条，休眠时的 CUDA 图池与可重放的权重加载。\n- 开启休眠时把 CUDA 图卸载到主存的选项后，原先休眠会把 CUDA 图池整份拷进锁页主存、唤醒时再拷回来；本次指出这份拷贝没必要——捕获结束后池子里不再分配新张量，只剩激活、内核工作区、索引器打分缓冲、MoE 临时空间这类每轮回放都会先写后读的临时数据，于是休眠改为直接释放池子，代价是唤醒要重新捕获、好处是不占锁页主存（#59909）。\n- MegaMoE 的 NVFP4 权重此前块级缩放因子的加载依赖宿主端状态和加载顺序、多个 scale 要在加载过程中合并，共享加载计划无法直接重放；本次让每个 NVFP4 scale 通过视图加拷贝单独落到自己的检查点张量、加载完再合并，属于既定加载计划工作项的一部分（#65254）。\n",
+    "sig-ci": "6 条，两处 wheel 内容遗漏都会到运行期才暴露。\n- **打包**：NUMA 包装脚本没被列进 setup.py 的打包数据，在没有 .git 的源码树（例如 git archive 导出）里构建的 wheel 就不带这个脚本，用 NUMA 绑定启动引擎核心时找不到脚本、进程以退出码 255 失败（#65756）；x86 CPU 的 wheel 里带三份按指令集区分的 C 扩展变体（主变体带 AVX512 与 AMX、以及各自的单独变体），运行时由 CPU 平台按宿主机挑一个，但预编译产物提取清单只列了主变体（#54478）。\n- **用例与覆盖**：LoRA 与转录测试在推理成功后于清理阶段报错——运行器析构时调 empty_cache，碰到了通过 fork 从更早用例继承来的 CUDA 缓存分配，本次改用 spawn 起子进程（#71890）。ROCm 上 MXFP4 空激活的在线量化用例自某次改动后一直失败，本次让它跑在 AITER Triton 后端上（#71892）。AMD 的 CI 此前只对 gfx942 与 gfx950 跑 GPQA 精度评测，本次把 RDNA 级的 gfx1151（Strix Halo）与 gfx1201（Radeon AI PRO R9700）加进构建矩阵（#71689）。自建基准与评测工具链九篇之首交付执行契约与插件/启动器接口，本批不含任何执行逻辑（#69645）。\n",
+    "other": "1 条，recipe 补一个平台条目。\n- Qwen4-35B-A3B 的 recipe 此前没有 DGX Spark 条目；作者套用 Blackwell 设置后，配 NVFP4 KV 缓存的服务在一分钟内退出，报 SM12x 上该配置需要专用内核源码，本次补上按该平台实际可用的配置（#71760）。\n"
+  },
+  "commits": [
+    {
+      "sha": "f8d35134050854e7f3fabae9d16a070d98132e05",
+      "comment": "Muse Spark 的 Quark MXFP4 检查点里，稠密解码层的 GEMM 仍是 BF16，包括融合 QKV 加输出门控投影，以及专家前后的池化与反池化层，低并发时它们在 decode 步里占掉很大一块时间。这次让标准在线量化配置能在 ROCm gfx950 上把它们转成 FP8 W8A8：既可以用 linear 加 ignore 的写法，也可以用按正则匹配层名的 targets 写法。检查点自带的量化方法继续管它已经量化的专家层，在线目标只作用于被留在 BF16 的那几层，加载器照常汇报量化层数与类型，示例里是 186 层、其中池化 62 层。PR 正文在此处被截断，未给出实测吞吐数字。",
+      "sig": "sig-quantization",
+      "sig_reason": "主旨是让在线量化配置把稠密线性层转成 FP8 W8A8，属于量化格式与量化路径。",
+      "tags": [
+        "feature",
+        "medium-risk",
+        "rocm",
+        "online-quantization",
+        "fp8",
+        "moe"
+      ],
+      "pr_number": 67381
+    },
+    {
+      "sha": "fb913c6e1854be2a6cc0f865a18506e027398275",
+      "comment": "聊天模板相关的服务端配置，包括模板本身、内容格式、默认模板参数、是否信任请求自带的模板、推理强度映射和工具字典，此前是一路逐个参数透传进入口层的，chat_params 默认值的合并也散在入口各处。这次把它们打包成 ChatTemplateConfig 并下沉到 renderer，默认值合并同样移进 renderer，是 #70307 之后的又一步。作者声明在线服务接口行为保持不变，验证方式只是让 CI 保持绿色，并且坦率承认 73 个文件的改动仍可能漏掉藏得深的问题。影响面覆盖 OpenAI 兼容与 Anthropic 入口的结构化决策与渲染路径，风险主要在行为回归而非新功能。",
+      "sig": "sig-core",
+      "sig_reason": "改动集中在 renderer 与入口层的配置传递方式，是前端与接口层的内部重构。",
+      "tags": [
+        "refactor",
+        "high-risk",
+        "renderer",
+        "entrypoints",
+        "chat-template",
+        "openai-api"
+      ],
+      "pr_number": 70979
+    },
+    {
+      "sha": "0b4382cd0162d252e7cd3a74c7dca7762b942790",
+      "comment": "此前前端要等数据并行协调员把绑好的 ZMQ 地址拿到手才启动引擎，可引擎其实是在自己的启动握手过程里收到这些地址的，两边本可以并行。这次改成先拉起协调员和本地多进程引擎、再等地址，IPC 路径和动态分配的 TCP 端口都适用，Ray 仍保持先等再启动。如果等待阶段抛异常，已经启动的本地多进程引擎会被关闭，原始异常继续往外传，不会把失败吞掉。地址等待仍由 --data-parallel-coordinator-startup-timeout-seconds 控制。PR 写明 29 项启动与超时配置测试通过且 pre-commit 干净，正文后面被截断，未给出启动时间的实测数字。",
+      "sig": "sig-large-scale-serving",
+      "sig_reason": "优化的是数据并行协调员与多进程引擎的启动编排，属于大规模部署路径。",
+      "tags": [
+        "performance",
+        "medium-risk",
+        "data-parallel",
+        "startup",
+        "engine-coordinator"
+      ],
+      "pr_number": 71341
+    },
+    {
+      "sha": "c5d66f10adaba91a420ffc3ce999d65285cb4376",
+      "comment": "这是 #59160 的后续。开启 sleep_mode_offload_cudagraph 时，原先休眠会把 CUDA graph 池整份拷到锁页主存、唤醒时再拷回来。这次指出这份拷贝没必要：捕获结束后池子里不再分配新张量，只剩激活、内核工作区、indexer 打分缓冲、MoE 临时空间这类每轮回放都会先写后读的临时数据。现在休眠时直接释放 cudagraph 标签而不做 CPU 备份，任何唤醒仍然把它映射回原来的地址，图不必重新捕获。判断逻辑并入已有的 discardable_allocations，那里本来就在决定哪些 weights 分配无需备份；池里还留着活张量时照旧备份还原，所以有人在池里长期持有缓冲也不会读出一堆垃圾，不需要额外的保护分支或报错路径。",
+      "sig": "sig-rl",
+      "sig_reason": "改动落在 sleep 与 wake 的显存分配器行为上，是休眠唤醒路径的优化。",
+      "tags": [
+        "performance",
+        "medium-risk",
+        "sleep-mode",
+        "cuda-graph",
+        "memory"
+      ],
+      "pr_number": 59909
+    },
+    {
+      "sha": "3d9fde2d97e5bc78674c8abdbcc55522870c6366",
+      "comment": "Kimi K3 的模型级序列并行此前只要流水线并行大于 1 就被关掉，导致生产用的张量并行 8、流水线并行 2、专家并行 8 拓扑跑不上 DeepGEMM MegaMoE 路径。这次让两者共存：只在混合专家后端是 deep_gemm_mega_moe、专家并行开启且张量并行大于 1 时才选中序列并行，非 MegaMoE 的行为保持不变。首个流水线阶段切分嵌入后的 token，后续阶段直接用已经在本地的 hidden_states 和 residual 行，不再切第二次。默认的流水线传输优化假设张量并行副本、接收端用一次 all-gather 重建，而序列并行下各个张量并行秩的数据本就不同，因此加了模型专用的传输覆盖，让对应的秩各自发送自己的分片。",
+      "sig": "sig-large-scale-serving",
+      "sig_reason": "核心是让序列并行与流水线并行共存并改流水线传输，属于并行编排能力。",
+      "tags": [
+        "feature",
+        "medium-risk",
+        "pipeline-parallel",
+        "sequence-parallel",
+        "moe",
+        "kimi-k3"
+      ],
+      "pr_number": 54347
+    },
+    {
+      "sha": "5fc22b6b6bee85ad159fc6d760948651d77573f2",
+      "comment": "数据并行注意力加专家并行部署 MoE 时，各秩的 prefill 进度不齐会抬高整步开销，此前已有多个 PR 处理同一问题。这次新增的 --enable-prefill-hold 默认关闭，关掉时什么都不变；开启后每一步所有数据并行秩一起挂起或放行 prefill，判据是一个线上拟合的非负三参数步成本模型，即常数项加批内 token 数项加序列长度项，再配合在线滑雪租借策略去权衡可摊销的浪费，同时给单次挂起的时长设上限。配套参数里 --prefill-hold-ttft-weight 默认 1.0，调大更偏向首 token 时延；--prefill-hold-max-wait 默认 1.0 秒。它不能与 prefill 调度间隔大于 1 或流水线并行大小大于 1 同时使用，作者说明这套机制自校准，不需要离线 profiling 也不需要固定步数。",
+      "sig": "sig-large-scale-serving",
+      "sig_reason": "改的是数据并行调度器的跨秩 prefill 协调策略，服务于大规模 MoE 部署。",
+      "tags": [
+        "feature",
+        "medium-risk",
+        "data-parallel",
+        "scheduler",
+        "moe",
+        "prefill"
+      ],
+      "pr_number": 66927
+    },
+    {
+      "sha": "f10d8e4c45d2d0d4fbbdb071491e5a23ee28a4aa",
+      "comment": "Qwen4Exp 的目标模型从 #70214 起就给 ParallelLMHead 传 quant_config，但多 token 预测草稿头自己建 lm_head 时漏了这个参数。遇到把 lm_head 也量化的 compressed-tensors 检查点，这里是通道级权重的 FP8 W8A8，目标头能正常加载，草稿头却因为参数是 BF16 装不下量化权重，启动阶段就先报 lm_head.weight_scale 找不到对应模块而失败，根本走不到草稿头共享目标头那一步。修复只有三行新增：给草稿头的 ParallelLMHead 传和目标头一样的 quant_config。没有量化 lm_head 的检查点不受影响。改动同时覆盖 AMD 与 NVIDIA 两份 mtp 实现。",
+      "sig": "sig-spec-decode",
+      "sig_reason": "出错与修复的位置都在多 token 预测草稿头的建模代码里，属于投机解码路径。",
+      "tags": [
+        "bugfix",
+        "low-risk",
+        "spec-decode",
+        "mtp",
+        "quantization",
+        "qwen4exp"
+      ],
+      "pr_number": 71999
+    },
+    {
+      "sha": "d4d5313884d22fa94973c61919dcda97b8a75084",
+      "comment": "FlashInfer 的混合专家适配器过去靠读私有属性 _transformed，把打包后的专家权重交给专家并行负载均衡使用。FlashInfer 在自家 #9621 里给同一批缓冲开了公开 getter，这次改成优先调用 get_transformed_weights()，同时对 FlashInfer 0.7.3 至 0.7.5 保留原有的访问路径。验证是在 vLLM 的两个提交上用 0.7.6 跑适配器测试，两次都是 9 个用例通过、46 个被筛掉，耗时 1.85 秒和 1.84 秒；另外在两张 Blackwell 上做过专家并行 2 的 NVFP4 独立探测，确认 getter 返回的是四个打包权重与缩放缓冲的可写别名，交换之后输出逐位一致。整个改动只有 10 行增 5 行删，目的是摆脱对私有字段的依赖。",
+      "sig": "sig-large-scale-serving",
+      "sig_reason": "改的是专家并行负载均衡读取打包专家权重的接口，服务于 MoE 大规模运行路径。",
+      "tags": [
+        "refactor",
+        "low-risk",
+        "moe",
+        "eplb",
+        "flashinfer"
+      ],
+      "pr_number": 71431
+    },
+    {
+      "sha": "a93eab708bd8265abb3bc644dd18dea0c2e2b14e",
+      "comment": "HY4 Flash 的 DFly 草稿此前用不上自适应验证，原因有三个：DFly 直接拒绝这个选项，它的采样路径绕开了共用的接受率估计器，NVIDIA 的滑动窗口注意力元数据构造器又要求所有 decode 长度一致。这次把它接到 #52228 引入的自适应验证实现上：新增一个模型级的能力标志并对 HY4 Flash 打开，把隐藏修正之后的采样改走 sample_draft()，从而复用已有的接受率估计器和验证反馈，同时给 NVIDIA Flash 的滑动窗口注意力后端声明变长 CUDA graph 支持。GPU 集成测试覆盖完整、部分和零验证预算三种预算，BF16 与 FP8 两种 KV 缓存，以及贪心和概率式草稿。PR 正文在示例命令处被截断，未给出加速数字。",
+      "sig": "sig-spec-decode",
+      "sig_reason": "为主 token 预测之外的 DFly 草稿启用自适应验证，是投机解码验证策略。",
+      "tags": [
+        "feature",
+        "medium-risk",
+        "spec-decode",
+        "adaptive-verification",
+        "dfly",
+        "cuda-graph"
+      ],
+      "pr_number": 71287
+    },
+    {
+      "sha": "0ee888df366c92838d7a71dc504fb9ae97459f3a",
+      "comment": "Qwen4-35B-A3B 的 FP8 检查点里，modules_to_not_convert 把 40 层的门控 delta 网络与 QSA 投影、共享专家、路由器、超连接投影、PLE 的 kv_proj、多 token 预测草稿头的 fc 以及词表 248320 的 lm_head 留在 BF16，这些层在 cuBLAS 的 gemvx 或 cutlass_80_wmma 上占掉 61% 到 65% 的 decode 内核时间，而已有的 SM121 方案表只写了大模型变体的 K=2560 形状。这次给 hidden_size 为 2048 的 BF16 decode GEMM 补上实测过的单卡与双卡 skinny GEMM 方案，改走 CuTe DSL 内核。并发 1、不用投机解码时，每输出 token 时延在单张 DGX Spark 张量并行 1 下降 14.4%，双张卡张量并行 2 下降 13.9%；带 k=3 草稿时分别是 11.6% 与 7.5%，逐 token 时延降 10.6% 与 8.4%。改动是在一个文件里净增 225 行。",
+      "sig": "sig-model-performance",
+      "sig_reason": "纯 decode GEMM 内核方案表扩充，收益写在每输出 token 时延上。",
+      "tags": [
+        "performance",
+        "low-risk",
+        "gemm",
+        "sm121",
+        "decode",
+        "cute-dsl"
+      ],
+      "pr_number": 71974
+    },
+    {
+      "sha": "77b6d4ea221378f0c5e7e10ea70360bb25aaa6fc",
+      "comment": "CI 上 Whisper 转录本身是成功的，失败发生在用例结束后：VllmRunner 析构时调用 empty_cache，碰到了通过 fork 从更早的用例继承来的 CUDA 缓存分配；同样的父进程实验在 Qwen3 多 LoRA 张量并行 2 用例上也能复现推理完成、清理阶段报错。原因是 VLLM_WORKER_MULTIPROC_METHOD 只管引擎子进程，管不到测试进程本身。修改是给这两个测试文件启用已有的 spawn 隔离方式，并用 multi_gpu_only 保留双卡要求，不新增共享 helper、也不动生产代码。",
+      "sig": "sig-ci",
+      "sig_reason": "只调整两个测试文件的进程启动方式来解决 CI 清理失败。",
+      "tags": [
+        "ci",
+        "low-risk",
+        "lora",
+        "test-isolation",
+        "cuda"
+      ],
+      "pr_number": 71890
+    },
+    {
+      "sha": "7c3d2cdbb90b08a8541ca62e2d66bb0f4c40d542",
+      "comment": "Qwen4Exp 的 GatedResidual 里 up 投影加门控混合每层要跑两次，Qwen4-35B-A3B 每步是 2 乘 40 次，Qwen3.8-Flash-Next 是 2 乘 48 次。#70750 已经加了一个把上投影和门控混合合成单个内核的 CuTe-DSL 小 M 版本，它的文档和支持性判断覆盖任何 SM80 及以上设备，但 hyperconnection.py 的分发只写了 SM100 和 SM90 两个分支，原则是每个实测过的架构一条分支，于是 SM120 与 SM121 上包括 RTX PRO 6000、RTX 50xx、GB10 在内仍先跑 F.linear 再跑单独的 hc_gate_mix。这次把 SM120 加进分发，净增 7 行、删除 0 行。可见的正文部分未给出实测收益数字。",
+      "sig": "sig-model-performance",
+      "sig_reason": "改动是 decode 内核的架构分发开关，目的是让已有融合小内核生效提速。",
+      "tags": [
+        "performance",
+        "low-risk",
+        "kernel-dispatch",
+        "hyperconnection",
+        "sm120",
+        "cute-dsl"
+      ],
+      "pr_number": 71783
+    },
+    {
+      "sha": "a4355878766db3707ffde3fe45b918ff3950309f",
+      "comment": "把 ROCm 的 AITER 从 v0.1.29.post1 升到 v0.1.30.post2。这个标签是 v0.1.30 再加两处修补：FlyDSL 升到 0.5.3，因为单用 v0.1.30 会锁 FlyDSL 0.5.1，直接破坏 MiniMax M3 专用 decode 与 DeepSeek-V4.1 单内核 decode 的数值；以及让 gfx942 的 FP8 混合专家 Down 内核在 FlyDSL 0.5.1 以上能编译的那个补丁，v0.1.30.post1 有 FlyDSL 升级却没有它。新版 AITER 在 vLLM 侧打破三个测试，PR 逐个修：未量化的 fp16 混合专家带 SwiGLU 钳制时，AITER 过去静默丢掉钳制、现在改成抛错，这类情况转由会真正应用钳制的 Triton 处理；MiniMax-M3 的 fused_moe 现在会在 decode 批大小上走 A4W4 路径。正文的对照表在此处被截断，未给出精度与性能的实测数字。",
+      "sig": "sig-quantization",
+      "sig_reason": "升级的是 ROCm 量化与混合专家内核库，连带调整 MXFP4 与 FP8 内核选择和分发。",
+      "tags": [
+        "dependency-bump",
+        "medium-risk",
+        "rocm",
+        "aiter",
+        "flydsl",
+        "moe"
+      ],
+      "pr_number": 69442
+    },
+    {
+      "sha": "2a075c1323d046e5867eacef26dedac678458fcb",
+      "comment": "在约 100 万 token 的超长提示下，Kimi K3 有时会跳过提示里预填的思考通道，直接写出回复并用 response 和 message 的关闭标记收尾，全程既不出现思考通道的关闭标记，也不出现 response 的开启标记。原来的 KimiK3ReasoningParser 只认思考通道的关闭标记，于是整段回复被当成 reasoning 返回、content 字段是空的，流式和非流式都一样。Kimi 厂商校验器的 BEAM 百万 token 基准只给 content 打分，700 个答案里有 144 个因此被判空。修复依据是：思考通道内、任何思考出口之前出现 response 关闭标记，就说明它前面的文本就是回复，SGLang 也是这么解析的。非流式的 extract_reasoning 现在把这段文本作为 content 返回，并处理好外层的包裹标记。",
+      "sig": "sig-core",
+      "sig_reason": "问题出在推理内容解析器的通道判定逻辑，属于解析器与输出语义。",
+      "tags": [
+        "bugfix",
+        "medium-risk",
+        "reasoning-parser",
+        "kimi-k3",
+        "streaming"
+      ],
+      "pr_number": 65169
+    },
+    {
+      "sha": "d54f62d7956bad0d95c19f81f0f25fc03f46eaf0",
+      "comment": "可扩展 KV 缓存的容量标定 warmup 此前只跑几条长 prompt，漏掉了那些按序列保存状态的内核，例如门控 delta 网络的分块 prefill。结果一步里塞进许多短 prompt 时会顶到 torch 显存上限而显存不足。这次补一个标定步，把 token 预算摊到每一个请求槽位上，把这类按序列分配的空间逼出来。验证在 MI355X、torch 2.13.0 加 rocm10.0.0、main 分支某个提交上进行：配合 #69471 的 2 GiB ROCm 下限时，原先在 CI 里显存不足的自适应验证标定用例现在通过，而 main 上 3 GiB 的下限把这个缺陷遮住了；短 prompt 突发在不启用自适应验证时也会撞到同一个显存不足，打上这个补丁就正常。代价是 Qwen3.5-0.8B 留给瞬态分配的余量从 2.92 GiB 涨到 4.5 GiB，其他模型不变，吞吐没有变化。",
+      "sig": "sig-large-scale-serving",
+      "sig_reason": "改的是 KV 缓存容量标定与显存预留，属于缓存与内存管理路径。",
+      "tags": [
+        "bugfix",
+        "medium-risk",
+        "kv-cache",
+        "warmup",
+        "memory",
+        "rocm"
+      ],
+      "pr_number": 69927
+    },
+    {
+      "sha": "e83a7cd0880af59aeac496be5c75aa9d4c1d53f4",
+      "comment": "MiniMax-M3 的整层单内核 decode 路径此前只接受 FP8 的 KV 缓存，遇到 AMD 在 MiniMax-M3.1 recipe 里默认使用的 NVFP4 就直接放弃融合、日志里写 mono decode off，低并发部署只能在单内核 decode 和多出 1.7 倍的 KV 容量之间二选一。这次让它也跑在 NVFP4 的 K/V 缓存和 NVFP4 的索引器 K 缓存上，长上下文下的索引器上下文并行在 NVFP4 索引缓存下同样可用，实现从 ROCm/ATOM 的 #3308 移植，两边的 NVFP4 页面逐字节相同。实测在 MI355X、张量并行 4、Quark MXFP4 权重配 DSpark k=3 草稿下，并发 1 时 2k 输入的输出吞吐是 333 对 192 token/s，16k 输入是 225 对 174 token/s，对比对象是原生 NVFP4 decode。",
+      "sig": "sig-model-performance",
+      "sig_reason": "主旨是把整层融合 decode 内核扩到 NVFP4 缓存上换取 decode 吞吐，收益写在吞吐数字上。",
+      "tags": [
+        "performance",
+        "medium-risk",
+        "rocm",
+        "nvfp4",
+        "kv-cache",
+        "mono-decode"
+      ],
+      "pr_number": 69734
+    },
+    {
+      "sha": "606251bbd194aefb786d13ce1d12964777f220f6",
+      "comment": "AMD 的 CI 此前只对 gfx942（MI300）和 gfx950（MI355）跑 GPQA 精度评测，DevLab Dispatch 机器上的 RDNA 级显卡没有覆盖。这次把 gfx1151（Strix Halo）和 gfx1201（Radeon AI PRO R9700）加进 docker-bake 的 CI_ARCH，让测试镜像为这两个架构编译，并在 test-amd.yaml 里补四条 GPQA 条目，两个架构各带普通后端和 AITER 后端，全部标成可选、镜像到 amdexperimental 与 amddevlab 队列。配置沿用已有的 models-spark.txt，也就是 openai/gpt-oss-20b、显存利用率 0.6、GPQA 阈值 0.568，依赖文件列表与 MI300 和 MI355 的条目对齐。只改流水线与镜像构建清单，不影响运行时。",
+      "sig": "sig-ci",
+      "sig_reason": "只新增 CI 评测条目和构建架构列表，属于流水线与镜像配置。",
+      "tags": [
+        "ci",
+        "low-risk",
+        "rocm",
+        "gpqa-eval",
+        "buildkite"
+      ],
+      "pr_number": 71689
+    },
+    {
+      "sha": "020d3b0e423668e10d3e5db82eb05bb7bf86412e",
+      "comment": "在 SM90 上配 FP8 KV 缓存时，主分支把滑动窗口注意力层交给 FA3、全注意力层交给 FA4 的非原生路径，两套内核行为不一致。这次让后端选择阶段就把 FA3 升级到 FA4，条件是 KV 缓存为 FP8 E4M3、头维度落在 64、96、128、192、256 之内、V 头维度与 Q 相同、没有用 softcap、也没开 batch invariance；用户显式指定 flash_attn_version 时仍然尊重。Gemma4 因此所有层统一跑 FA4：头维度 256 的滑动窗口层像 FA3 那样先把 Q 量化成 FP8，再走 FA4 在 E4M3 的 Q/K/V 上用 FP8 WGMMA 的原生前向；头维度 512 的全注意力层保留原有 BF16 Q 路径。改动同步调整了 vllm_flash_attn 的外部依赖版本，并补了 MMA 选择与头组数量的测试。PR 正文在此处被截断，未给出实测吞吐或精度数字。",
+      "sig": "sig-model-performance",
+      "sig_reason": "主旨是让 SM90 的注意力走 FA4 原生 FP8 前向，属于注意力内核的性能与路径改动。",
+      "tags": [
+        "performance",
+        "medium-risk",
+        "attention-backend",
+        "fp8-kv-cache",
+        "flash-attn-4",
+        "sm90"
+      ],
+      "pr_number": 63139
+    },
+    {
+      "sha": "98c7ff97397406a21b59494d9ce7aa4f63fff264",
+      "comment": "一个打包遗漏引发运行时崩溃：setup.py 的 package_data 没列出 vllm/utils/numa_wrapper.sh，在没有 .git 的源码树（例如 git archive 导出）里构建的 wheel 就不带这个脚本，于是 numa 绑定启动引擎核心时找不到脚本，进程以 255 退出并报 Failed core proc(s)。这次把脚本加进 package_data，让这类 wheel 也带上它；#61258 引入的默认尽力绑定走同一条路径，同样被覆盖。验证方式是作者观察到已安装目录里确实缺该文件（wheel 如何构建未知），并在四路张量并行的多节点环境复现过 serve 启动失败，修复后对默认绑定只做代码路径追踪、没有实跑。改动 3 行，风险低，但影响所有从导出树打包的用户。",
+      "sig": "sig-ci",
+      "sig_reason": "只改 setup.py 的 wheel 打包清单，属于构建产物问题而非引擎行为。",
+      "tags": [
+        "bugfix",
+        "low-risk",
+        "packaging",
+        "wheel",
+        "numa-binding"
+      ],
+      "pr_number": 65756
+    },
+    {
+      "sha": "d865a269aa219b5cdebd9a6388711e90cc603e07",
+      "comment": "服务进程收到退出信号后，引擎核心还在排空在途请求，但 /v1/realtime 路由仍会接受新的 WebSocket 会话并回 session.created，客户端以为连上却拿不到结果。这是 @hickeyma 在评审 RFC #65545 时点名「值得单独修」的缺陷，本 PR 只修它，不依赖 #65545 和 #65546。做法是在应用状态加一个 draining 标志，由 shutdown 处理程序置位，之后新建的 realtime 连接立刻以 1001 Going Away 关闭并附带 Server shutting down 原因，不再发送 session.created。信号之前已建立的会话不受影响，引擎核心原有的关闭行为也没动。改动 138 行，含新的校验测试和语音转写文档更新。",
+      "sig": "sig-core",
+      "sig_reason": "改是在线服务端点的关闭生命周期与启动器逻辑，属接口层行为修正，不涉及语音模型能力。",
+      "tags": [
+        "bugfix",
+        "medium-risk",
+        "realtime-api",
+        "shutdown",
+        "speech-to-text"
+      ],
+      "pr_number": 67139
+    },
+    {
+      "sha": "c605d5447f77d9d28d904b2abf86889fa59e80e5",
+      "comment": "SM12x 上 b12x 后端的 NVFP4 W4A16 线性层过去在第一次看到新的行数分桶时才现场准备 plan，这个动作可能发生在 CUDA graph 捕获之后。结果是 nvidia/NVIDIA-Nemotron-3.5-Bolt-74B-A9B-24GB 配 --linear-backend b12x 能加载、能捕获，却在第一个长 prompt 上先报 BlockscaledQuery recipe=nvfp4 num_tokens=2048 未准备的告警，随后 torch 抛 CUDA error: an illegal instruction was encountered。这次把每层 plan 提前到加载阶段构建，覆盖所有 CUDA graph 捕获尺寸和调度器的 token 容量，并像 ModelOptBlockQuantLinearMethod 已有做法那样在每次调用时显式传入；profile 运行会在捕获之前把它准备好。验证环境是一块 RTX 6000D（SM120）、b12x 1.5.1，与主分支 46f36fa294 对比，但正文被截断，未给出实测数字。改动 255 行并更新 b12x 量化文档与测试，后续 #68472 在此基础上继续。",
+      "sig": "sig-quantization",
+      "sig_reason": "修的是 NVFP4 W4A16 量化线性内核的 plan 准备时机，属量化内核自身缺陷。",
+      "tags": [
+        "bugfix",
+        "medium-risk",
+        "nvfp4",
+        "b12x",
+        "cuda-graph",
+        "sm120"
+      ],
+      "pr_number": 64766
+    },
+    {
+      "sha": "523175e047c6e205061dbe91d676f7efacc5a4a3",
+      "comment": "给 moonshotai/Kimi-K3.1-Pro 传 reasoning_effort 为 medium 原来返回 HTTP 500。根因是渲染器对所有 kimi_k31 checkpoint 都放行 medium（_K31_THINKING_EFFORTS），而模型自带的 encoding_k3.py 只接受 low、high、max，其他值直接 assert；AssertionError 没有被映射成客户端错误，就冒泡成 500。这次在 KimiK3Renderer 里给 checkpoint 的 apply_chat_template 调用加上保护，捕获 AssertionError 后抛 VLLMValidationError，由于所有路由都经过这个调用，chat、render、tokenize 和 Responses API 统一返回 400 并带上编码器自己的消息。PR 原本还加了 Chat Completions 的顶层 thinking 对象，评审后因 chat_template_kwargs 已覆盖而删掉。改动 19 行加渲染器测试，风险低。",
+      "sig": "sig-core",
+      "sig_reason": "改动在聊天渲染器与错误映射层，属解析与前端接口范畴。",
+      "tags": [
+        "bugfix",
+        "low-risk",
+        "renderer",
+        "kimi-k3",
+        "error-mapping"
+      ],
+      "pr_number": 69623
+    },
+    {
+      "sha": "5f21430105ee6d95e56c91b10cc7ca0bd66ec8a7",
+      "comment": "这是 #64418 加载计划的 L2 项，也关掉 RFC 里的 X5，目标是让 MegaMoE 的 NVFP4 权重可被计划重放。之前块级 scale 的加载依赖宿主端状态和加载顺序，多个 scale 要在加载过程中合并，load plan 无法直接重放。现在每个 NVFP4 scale 通过视图加 copy_ 单独落到自己的 checkpoint 槽位，合并推迟到全部加载以及每次重载之后由 process_weights_after_loading 完成，块级 scale 加载器退化成一次字节视图拷贝，于是所有 routed MegaMoE 名字都能规划为直接拷贝。PR 同时指出一处潜在问题：P1 阶段用 meta tensor 调用加载器时 DeepGemmMegaMoEExperts 会跳过 _record_global_scale 记账，planned 更新后 l2_activation_scale 会残留旧值，但主分支走不到，因为唯一使用这个类的 NVFP4 模型 MiniMax-M3 把相关取值固定了。改动 316 行，带内核与模型两个测试文件。",
+      "sig": "sig-rl",
+      "sig_reason": "主旨是把 MegaMoE 权重加载改成可重放的权重更新路径，服务于 RL 权重同步接口。",
+      "tags": [
+        "refactor",
+        "medium-risk",
+        "moe",
+        "nvfp4",
+        "weight-loading",
+        "load-plan"
+      ],
+      "pr_number": 65254
+    },
+    {
+      "sha": "937ab3837e9b19af5e79681c800e3c2edd3920e5",
+      "comment": "新增 Qwen4 MoE 支持，体量很大：5437 行新增、95 个文件。在既有 Qwen4Exp 实现之上加 Qwen4MoeForConditionalGeneration，模型类型 qwen4_moe，配套架构别名与配置处理。KV 缓存这块给 QSA 层加了 NVFP4 路线，用 --kv-cache-dtype nvfp4 打开，SM100 与 SM103 走 FlashInfer 的 PrimTS，SM89 与 SM90 退回 FlashInfer 默认稀疏内核。前端补了原生 Qwen4 聊天渲染和 qwen4 推理、工具解析器，Python 与 Rust 各一份。内核侧针对该模型形状在 NVIDIA 上做调优并启用 PDL，AMD 侧接入 AITER 的 QSA 索引打分与融合的门控 delta 网络 prefill，另外新增 16 位与整型的融合门控 delta 网络 decode 内核、hc_down_silu 与 hc_up_gate_mix 算子并注册到 torch 绑定。构建流水线的内核测试区域也一并改动。PR 的效果段落仍是模板占位，没有给出实测数字。",
+      "sig": "sig-core",
+      "sig_reason": "整体是新模型建模与前后端接入，性能与量化改动都是围绕该模型落地。",
+      "tags": [
+        "feature",
+        "high-risk",
+        "qwen4",
+        "moe",
+        "model-support",
+        "kernel"
+      ],
+      "pr_number": 71659
+    },
+    {
+      "sha": "3b3bb72912d7c3e4e3e4951e3087b0ae10109f78",
+      "comment": "在专家并行下，AITER Triton 的 MXFP4 MoE 之前按全局专家路由，本地权重被全局专家 id 索引；W4A4 路径虽声称接受专家并行，索引其实错了。这次改成只在本机专家上跑，与 ROCm/ATOM 做法一致：aiter 的 top-k 结果直接喂给 ep_sort_routing，是 #59255 的后续。效果数字明确：DeepSeek-V4-Pro 八路专家并行下输出吞吐相对 #59255 提升 1.1 到 2.6 倍，每个并发档都不再落后于 triton_unfused；gpt-oss-120b 提升 1.1 到 2.0 倍且并发 1 无回退。gfx950 上 DeepSeek-V4-Pro 从 63/311/651/888/1275 tok/s 升到 68/481/1402/2159/3322，gsm8k 0.935 对 0.930；gpt-oss-120b 从 263/1384/3722/5784/8920 升到 286/1722/6138/11080/17622，gsm8k 0.905 比 #59255 的 0.920 略低。",
+      "sig": "sig-quantization",
+      "sig_reason": "改动落在 MXFP4 W4A16 与 W4A4 量化 MoE 专家内核的路由方式上。",
+      "tags": [
+        "performance",
+        "medium-risk",
+        "rocm",
+        "aiter",
+        "mxfp4",
+        "moe",
+        "expert-parallel"
+      ],
+      "pr_number": 63800
+    },
+    {
+      "sha": "d5a93a5759550e58e03b03155c5ec04ab1dc393b",
+      "comment": "Gemma4 的多 token 预测草稿层过去在草稿模型建好之后才由 Gemma4Speculator 设置 kv_sharing_target_layer_name。结果 Attention 层按新值决定要不要写 KV，而它的 attention impl 仍拿着构造时的 None，validate_kv_sharing_target 也从未运行。现在目标层在模型构造阶段选定，取同一种注意力类型里最后一个持有 KV 的目标层，并在自己的层注册之前传给 Attention；speculator 只在加载后拷贝目标层的 KV scale。如果草稿层类型在目标模型里不存在，现在直接抛异常，而不是打一条警告留下一层没有 KV 来源。这还顺手消除了构造后修改 Attention 配置的入口，注意力后端重构 RFC #42449 依赖这一点。验证是单卡 H200 上 google/gemma-4-E4B-it 配它的 assistant 模型对比主分支 5fafe9cda8，但正文截断，接受率等数字未给出。",
+      "sig": "sig-spec-decode",
+      "sig_reason": "改的是 Gemma4 多 token 预测草稿层的 KV 共享目标选择时机。",
+      "tags": [
+        "bugfix",
+        "medium-risk",
+        "spec-decode",
+        "mtp",
+        "kv-sharing",
+        "gemma4"
+      ],
+      "pr_number": 71205
+    },
+    {
+      "sha": "52c7dea8ab3294f21d378d0a47d3234c5acb4396",
+      "comment": "在 NVIDIA 机密计算模式下 NVFP4 模型加载失败。根因是 #59981 给 Tensor.cuda 打的补丁在回退到原始实现时把 memory_format 按位置传参，而原生 cuda() 只接受关键字，于是引擎启动报 TypeError: cuda() takes from 0 to 2 positional arguments but 3 were given。修复只有一行，改成关键字传入，效果是机密计算下所有阻塞式或在设备上的 .cuda() 调用行为与普通模式一致。新增两个回归测试：机密计算补丁套件里的单元测试，以及机密计算下一次端到端 NVFP4 加载。验证环境是一块 NVIDIA RTX PRO 6000 Blackwell 服务器版、驱动 580.196.07，用 VLLM_CONFIDENTIAL_COMPUTE=1 强制安装与真实机密计算 GPU 相同的补丁。改动 21 行，风险不高，但卡住一整类合规部署。",
+      "sig": "sig-core",
+      "sig_reason": "缺陷在机密计算的运行时张量补丁层，NVFP4 只是触发场景。",
+      "tags": [
+        "bugfix",
+        "low-risk",
+        "confidential-computing",
+        "nvfp4",
+        "weight-loading"
+      ],
+      "pr_number": 69945
+    },
+    {
+      "sha": "2ade0107f146dd19cb03af5b736e9992dedc1808",
+      "comment": "Anthropic 兼容接口的 count_tokens 会渲染多模态 prompt 但从不把它发给引擎。修复前渲染用的是生成侧的 sender 缓存，于是数一次 token 就让 sender 认为图片已经交付，而引擎其实没收到，随后同一张图的第一次生成就会出问题（#71216）。/tokenize 早就有只给 processor 用的缓存来隔离这种情形（#38545），Anthropic 的 token 计数没走那条路。这次把已有的 skip_mm_cache 选项透传到共享的聊天渲染 helper，并只在 Anthropic count_tokens 处打开，生成路径的默认值不变；模型检查、preflight 和 token 上限都保留。多模态 token 计数的集成套件也加了回归：计数新图要返回 token 数，第一次用同一张图生成要成功且输入 token 数一致。改动 53 行。",
+      "sig": "sig-core",
+      "sig_reason": "修的是兼容接口 token 计数与多模态缓存的服务端交互，不涉模型内核。",
+      "tags": [
+        "bugfix",
+        "low-risk",
+        "anthropic-api",
+        "multimodal-cache",
+        "token-counting"
+      ],
+      "pr_number": 71234
+    },
+    {
+      "sha": "4d9af80ae5f0e26ecca1ab5117dad5c82ab25144",
+      "comment": "#61962 之后，ROCm 上 tests/quantization/test_online.py 的 mxfp4_null_activation_override 用例一直失败。该用例请求 BF16 的 MoE 激活（activation 设为空）并开启 AITER，于是选中 AITER_MXFP4_BF16 专家；#61962 让这类专家拒绝任何自己不计算的激活请求，而它们始终用 MXFP8 计算，模型加载直接抛 ValueError。由于这个拒绝是有意设计（_aiter_deferred_activation_key 的文档字符串明确点名了显式空值这种情况），需要改的是测试本身。这次把该用例切到 AITER Triton 后端上跑，只改 7 行，影响面限于测试。#67529 在一个更大的草案里对同一用例做了类似处理。",
+      "sig": "sig-ci",
+      "sig_reason": "只调整一个量化在线测试用例的后端选择，属于测试资源配置。",
+      "tags": [
+        "test",
+        "low-risk",
+        "rocm",
+        "mxfp4",
+        "aiter",
+        "online-quantization"
+      ],
+      "pr_number": 71892
+    },
+    {
+      "sha": "dccb35f750e395008692ae4c4dda37717b9a9cad",
+      "comment": "x86 CPU 的 wheel 里带三份 C 扩展变体：主 _C（AVX512 加 AMX）、_C_AVX512、_C_AVX2，运行时由 CpuPlatform.import_kernels() 按宿主机指令集挑一个。但 setup.py 的预编译产物提取清单只列了 vllm/_C.abi3.so，所以按 docs/getting_started/installation/cpu.md 走的纯 Python 安装拿不到 AVX512 和 AVX2 那两个库。在没有 AMX 的 x86 机器上失败还是延迟暴露的：import vllm 能成功，import_kernels() 只发一条 warning_once，进程到引擎启动阶段才崩。这次把两个变体补进提取清单，改动 4 行，覆盖所有用 VLLM_USE_PRECOMPILED 配 cpu 变体安装的 CPU 用户。",
+      "sig": "sig-ci",
+      "sig_reason": "改的是 setup.py 预编译 wheel 的产物提取清单，属构建配置。",
+      "tags": [
+        "bugfix",
+        "low-risk",
+        "cpu",
+        "wheel",
+        "packaging",
+        "isa-dispatch"
+      ],
+      "pr_number": 54478
+    },
+    {
+      "sha": "c1c04896c1aa7db80c5c6d6872fdcedfa1b3a7f2",
+      "comment": "SM89 之前的 GPU（A100 是 SM80、RTX 30 系与 A 系列是 SM86）上跑 Qwen4Exp，也就是 Qwen3.8-Flash-Next，若显式把 attention-config 里的 indexer_kv_dtype 设成 fp8，引擎会先加载权重、再死在 Triton 编译错误上。原因是 QSAIndexer 把 Q 与压缩后的 key 缓存存成 torch.float8_e4m3fn 传给 _qsa_prepare_kernel、_qsa_mqa_paged_uniform_kernel、_qsa_mqa_paged_prefill_kernel，而 Triton 在 SM89 以下没有 fp8e4nv 的降级实现，第一次编译就失败，profile 运行或 QSA 的 Triton 路径都会撞上。默认值不受影响，auto 解析成 BF16。这次加了 7 行守卫，在建索引器时、权重加载之前就报错，并在消息里直接给出可用的设置。",
+      "sig": "sig-quantization",
+      "sig_reason": "校验对象是 QSA 索引缓存的 FP8 dtype 在旧架构上的可用性。",
+      "tags": [
+        "bugfix",
+        "low-risk",
+        "fp8",
+        "kv-cache-dtype",
+        "qsa-indexer",
+        "sm89"
+      ],
+      "pr_number": 71748
+    },
+    {
+      "sha": "2d97547718d5fd98d2cde463ae3ae59f71824333",
+      "comment": "Qwen4-35B-A3B 的 recipe（#71737）没有 DGX Spark 条目，作者套用 Blackwell 设置后，配 --kv-cache-dtype nvfp4 的 vLLM 在一分钟内退出，报 RuntimeError 说 SM12x 上的 QSA NVFP4 需要 cake_qsa_nvfp4 内核源码。镜像 vllm/vllm-openai:qwen4 虽为 sm_80、sm_90a、sm_100a、sm_103a、sm_120a 打包了该内核，但其 README 写明内核要求算力精确匹配且不含 12.1，GB10 正在被排除之列。作者改用 FP8 的 K/V 缓存，在单块 GB10 上跑通 Qwen/Qwen4-35B-A3B-FP8，于是把 dgx_spark_gb10 加进 recipe 的 FP8 变体并标记为已验证，覆盖 --kv-cache-dtype fp8 与 --gpu-memory-utilization 0.75，另外补了服务说明和排障条目。只改 recipe 文件 25 行，属文档级变更。",
+      "sig": "other",
+      "sig_reason": "只修改 recipes 下的 YAML 部署说明，未触碰引擎代码。",
+      "tags": [
+        "docs",
+        "low-risk",
+        "recipe",
+        "dgx-spark",
+        "qwen4",
+        "fp8-kv-cache"
+      ],
+      "pr_number": 71760
+    },
+    {
+      "sha": "325fb9677a720b8e9ed100e5f6a33329ee19c1cf",
+      "comment": "topk_softmax 与 topk_sigmoid 背后的融合 topkGating 内核过去只覆盖有限的专家数：128 以内的 2 的幂、192、256、320、384、448、512、576，sigmoid 另有 352。其他专家数以及行填充后的输入都退回 moeSoftmax 加 moeTopK 两个非融合内核，慢 3 到 7 倍，而做过专家剪枝的 checkpoint 几乎总会落在这些数字上，例如 109 个专家。这次让任意不超过 512 的专家数都能走融合内核，原本已有融合内核的数量编译出的代码与主分支完全一致。B300 上用 Qwen3-30B-A3B-FP8-REAP-15-uniform（109 专家）跑 vllm bench forward：解码批 128 时 top-k 内核时间从 500 微秒降到 324 微秒，单步耗时 10.76 毫秒到 10.50 毫秒，降 2.4%；8192 token 的 prefill 从 5071 微秒降到 881 微秒，耗时 79.36 毫秒到 75.68 毫秒，降 4.6%。改动 129 行并补了融合 top-k 的内核测试。",
+      "sig": "sig-model-performance",
+      "sig_reason": "纯 MoE top-k CUDA 内核的覆盖范围与性能提升，不改语义。",
+      "tags": [
+        "performance",
+        "medium-risk",
+        "moe",
+        "topk-kernel",
+        "cuda",
+        "pruned-experts"
+      ],
+      "pr_number": 68801
+    },
+    {
+      "sha": "3e9232d4c4178cbc50e8a5b3fca0a09915fb1547",
+      "comment": "这是 vLLM 自建基准与评测工具链 BYOG 九个 PR 里的第一个，定位是「头文件」：本批不含任何执行逻辑，只交付数据结构与 Python 接口，让后续基准、评测插件在固定契约上开发。改动集中在 tools/byog 下四个新文件，interfaces.py 给出插件与启动器接口，schemas/execution.py 按层次定义 YAML 形状，从用户写的 RunSpec、工作负载声明的 WorkloadDefinition 与 SuiteDefinition，一直到交给 runner 的 ResolvedJob。规划中的分工是校验与合并、作业协调器、基准与评测插件、平台适配器和 JSONL 结果写入分别由后续 PR 承担。纯新增 509 行，不触碰推理路径，短期风险低；代价是契约一旦定下，后续八个 PR 要受它约束。",
+      "sig": "sig-ci",
+      "sig_reason": "新增的是基准与评测工具链的接口骨架，属测试与评测基础设施。",
+      "tags": [
+        "feature",
+        "low-risk",
+        "benchmark-harness",
+        "byog",
+        "interfaces"
+      ],
+      "pr_number": 69645
+    }
+  ]
+}
